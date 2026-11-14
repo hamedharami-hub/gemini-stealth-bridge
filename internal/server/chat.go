@@ -326,6 +326,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 			servedID, servedLabel string
 			identityConflict      bool
 			mediaToolUsed         bool
+			fabricatedLimitClaim  bool
 			lastImages            []gemini.GeneratedImage
 			lastVideos            []gemini.GeneratedVideo
 			lastCID, lastRID      string
@@ -475,7 +476,16 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					if frameMismatch {
 						return transport.ErrStopStreaming
 					}
-					if stream && !buffered && ctx.Err() == nil {
+					// Gemini Web sometimes invents an exhausted "tool call limit / 0
+					// remaining" quota and answers without calling a tool. Detect that
+					// fabrication BEFORE any of it is streamed, so the turn can be
+					// retried with a correction note instead of showing the user a
+					// limitation that does not exist.
+					if hasTools && !mediaToolUsed && sentText == "" && !fabricatedLimitClaim &&
+						len(text) >= 60 && toolbridge.IsFabricatedToolLimitClaim(text) {
+						fabricatedLimitClaim = true
+					}
+					if stream && !buffered && ctx.Err() == nil && !fabricatedLimitClaim {
 						if !strings.HasPrefix(text, sentText) || (s.Cfg.LiveThoughts && !strings.HasPrefix(thoughts, sentThought)) {
 							return transport.NewUpstreamError("upstream revised an already streamed answer", 502, "upstream_revision", nil, nil)
 						}
@@ -523,15 +533,15 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 								return err
 							}
 						}
-						canStreamText := identityVerified
+						canStreamText := identityVerified && !fabricatedLimitClaim
 						if canStreamText {
 							if !hasTools && strings.HasPrefix(text, sentText) && len(text) > 240 && len(text) > len(sentText) && gemini.GeminiErrorReply(text) == "" {
 								startStream(false)
 								emit(sseDeltaContent{Content: text[len(sentText):]}, nil, nil)
 								sentText = text
 								lastActiveKeepaliveAt = time.Now()
-						} else if hasTools && !mediaToolUsed && (toolStreamer == nil || !toolStreamer.SentAny()) && len(text) > 240 {
-							if safePrefix := toolbridge.SafeStreamablePrefix(text); len(safePrefix) > len(sentText) && strings.HasPrefix(safePrefix, sentText) && gemini.GeminiErrorReply(text[:240]) == "" {
+							} else if hasTools && !mediaToolUsed && (toolStreamer == nil || !toolStreamer.SentAny()) && len(text) > 240 {
+								if safePrefix := toolbridge.SafeStreamablePrefix(text); len(safePrefix) > len(sentText) && strings.HasPrefix(safePrefix, sentText) && gemini.GeminiErrorReply(text[:240]) == "" {
 									startStream(false)
 									emit(sseDeltaContent{Content: safePrefix[len(sentText):]}, nil, nil)
 									sentText = safePrefix
@@ -574,6 +584,19 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 			toolsRaw,
 			toolChoiceRaw,
 		)
+
+		if fabricatedLimitClaim && runCheck == nil && (interpreted == nil || len(interpreted.Calls) == 0) {
+			// The model invented a tool-call budget instead of calling a tool. The
+			// tool_call_error path below retries the same request with a
+			// correction note, so the fabricated limitation never reaches the user.
+			runCheck = transport.NewUpstreamError(
+				"the model invented a tool-call quota/limit instead of calling a declared tool",
+				502,
+				"tool_call_error",
+				nil,
+				nil,
+			)
+		}
 
 		if runCheck != nil {
 			var ue *transport.UpstreamError

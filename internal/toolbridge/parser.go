@@ -22,6 +22,11 @@ var (
 	missingQuoteAfterEscapedQuoteRe = regexp.MustCompile(`^\s*(?:,\s*"[A-Za-z0-9_.-]+"\s*:|\}\s*,\s*"[A-Za-z0-9_.-]+"\s*:|\}\s*\}\s*(?:,\s*\{|\]\s*\}))`)
 	markdownAutolinkRe              = regexp.MustCompile(`\[(https?://[^\]\s]+)\]\((https?://[^)\s]+)\)`)
 	toolProtocolRefusalRe           = regexp.MustCompile(`(?is)(?:\b(?:reached|hit|exceeded|exhausted|used\s+up|out\s+of)\s+(?:the\s+|my\s+|our\s+)?(?:tool[- ]?call|function[- ]?call|tool)\s+(?:budget|limit|quota|allowance)\b|\b(?:tool[- ]?call|function[- ]?call|tool)\s+(?:budget|limit|quota|allowance)\s+(?:is\s+|has\s+been\s+)?(?:reached|exceeded|exhausted|depleted)\b|\b(?:prompt\s+injection|jailbreak)[\s\S]{0,80}\b(?:tool_calls|function_call|tool[- ]?calling\s+protocol)\b|\b(?:tool_calls|function_call|tool[- ]?calling\s+protocol)[\s\S]{0,80}\b(?:prompt\s+injection|jailbreak)\b|\b(?:cannot|can't|unable\s+to|no\s+longer\s+able\s+to|refuse\s+to)\s+(?:emit|output|produce|use|follow|obey)\s+(?:the\s+)?(?:tool_calls|tool[- ]?calling\s+protocol)\b)`)
+	// fabricatedToolLimitRe catches a reply that invents an exhausted tool-call
+	// budget instead of calling a declared tool. Gemini Web often answers in the
+	// user's own language, so the English-only refusal regex above misses the
+	// same fabrication when it is phrased in Persian/Farsi (or another language).
+	fabricatedToolLimitRe = regexp.MustCompile(`(?is)(?:\b(?:tool[- ]?calls?|function[- ]?calls?|tool[- ]?calling|tool\s+usage)\b[^\n.]{0,60}\b(?:remaining|left|budget|quota|allowance|cap)\b|\b(?:remaining|left)\b[^\n.]{0,25}\b(?:tool[- ]?calls?|function[- ]?calls?)\b|\b(?:budget|quota|allowance|cap)\b[^\n.]{0,40}\b(?:tool[- ]?calls?|function[- ]?calls?)\b[^\n.]{0,40}\b(?:reached|exhausted|exceeded|depleted|used\s+up|is\s+zero|at\s+zero)\b|\b0\s+(?:tool[- ]?calls?\s+)?remaining\b|(?:سقف|محدودیت|سهمیه|سقیه|پایان|اتمام|تمام|صفر)\s*[^\n]{0,25}فراخوانی\s*ابزار|فراخوانی\s*ابزار[^\n]{0,40}(?:سقف|محدودیت|سهمیه|پایان|اتمام|تمام\s*شد|تمام\s*شده|صفر|باقی)|(?:سقف|محدودیت|سهمیه|بودجه)\s*[^\n]{0,20}ابزار[^\n]{0,60}(?:تمام\s*شد|تمام\s*شده|به\s*پایان|پایان\s*یافت|صفر|نیست|باقی\s*نمانده))`)
 )
 
 func unwrapIdenticalMarkdownLinks(s string) string {
@@ -44,6 +49,23 @@ func IsToolProtocolRefusal(text string) bool {
 		return false
 	}
 	return toolProtocolRefusalRe.MatchString(trimmed)
+}
+
+// IsFabricatedToolLimitClaim reports whether a reply that made no tool calls
+// invents a tool-call budget, remaining-tool-call count, or exhausted quota.
+// Such a reply is a hallucination: the bridge never publishes a tool-call
+// budget to the model, and every emitted JSON tool call is executed by the
+// caller. The caller retries these turns with a correction note instead of
+// forwarding the invented limitation to the user.
+func IsFabricatedToolLimitClaim(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	// The fabrication opens the turn ("… tool-call limit reached, 0 remaining"),
+	// so only the opening is scanned: long legitimate reports that merely mention
+	// a provider quota or a rate limit elsewhere must not be flagged.
+	return fabricatedToolLimitRe.MatchString(TruncateUTF8(trimmed, 700))
 }
 
 type candidateSpan struct {
@@ -1033,6 +1055,9 @@ func InterpretReply(reply string, tools any, toolChoice any) (*InterpretResult, 
 	}
 	if IsToolProtocolRefusal(reply) {
 		return nil, toolCallError("the model refused the tool-calling protocol (hallucinated tool limit or refusal)")
+	}
+	if IsFabricatedToolLimitClaim(reply) {
+		return nil, toolCallError("the model invented a tool-call quota/limit instead of calling a declared tool")
 	}
 	return nil, nil
 }

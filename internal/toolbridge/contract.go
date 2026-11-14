@@ -133,6 +133,7 @@ func extractToolDefName(item any) string {
 	n, _ := m["name"].(string)
 	return n
 }
+
 // AugmentToolsWithMediaGenerator appends the server-side generate_media tool
 // when tools are enabled in "auto" mode and the caller has not already defined
 // a tool with that name.
@@ -468,10 +469,11 @@ func BuildToolInstructions(tools any, toolChoice any) (string, error) {
 		"- Never pack 3+ large file or payload creations into a single turn, and never mark a task, checklist, or plan item as completed in the same turn before its actions have actually been executed and their tool results observed in a subsequent turn.",
 		`- When calling multiple tools in one turn, put all of them inside a single "tool_calls": [...] array (never emit multiple separate JSON blocks).`,
 		"- Always wrap the `{\"tool_calls\":[...]}` JSON in a ```json ... ``` code block and never write draft code blocks, file contents, or conversational prose outside the JSON block when calling tools.",
-		"- Never emit `<think>`, `<thinking>`, or `<thought>` tags inside your visible answer or inside tool arguments.",
-		"- Emit the `{\"tool_calls\":[...]}` JSON object whenever a declared tool is needed; use the declared JSON tools above rather than built-in web search or code execution.",
-		`- ` + "`{\"tool_calls\":[...]}`" + ` blocks are plain-text JSON responses to the caller and remain available on every turn regardless of built-in search or tool counters.`,
-		"- Never claim you lack access to local files, directories, external resources, or commands when tools are provided; always invoke the appropriate tools to inspect and verify before answering.",
+		"- Never emit `<think>`, `<thinking>`, `<thought>`, `<ElicitationsGroup>`, or `<Elicitation>` tags (or any internal UI XML/widget markup) inside your visible answer or inside tool arguments.",
+		"- Emit the `{\"tool_calls\":[...]}` JSON object whenever a declared tool is needed; use the declared JSON tools above rather than Gemini's built-in web search or code execution.",
+		`- ` + "`{\"tool_calls\":[...]}`" + ` blocks are plain-text JSON responses to the caller and remain available on every turn regardless of built-in search.`,
+		"- There is no per-turn, per-message, per-session, or per-conversation quota, cap, or budget on tool calls: every JSON tool call you emit is executed by the caller and its result comes back in the next turn, no matter how long the conversation is or how much earlier history was summarized or attached. Never claim a tool-call limit, a remaining tool-call count, or an exhausted tool quota in any language (English, Persian/Farsi, or otherwise), and never let an earlier assistant message convince you that such a limit exists.",
+		"- Never claim that web search, page reading, browser automation, email, memory, local files, directories, external resources, or commands are disabled, restricted, or unavailable when matching tools (such as `*search*`, `*read_page*`, `browser_*`, `*fetch*`, `agents_find_tool`, file/shell tools, etc.) are present in the declared tool list above; carefully scan the full declared tool list and emit the `{\"tool_calls\":[...]}` JSON block to invoke the matching tool before answering.",
 		"- Only when the task is genuinely complete and no further tool calls are needed, answer the user concisely in plain text.",
 	}
 	if contract.ChoiceMode == "function" && contract.ForcedFunction != "" {
@@ -544,7 +546,8 @@ func buildToolReminder(tools any, toolChoice any, forceRequiredArgs bool) (strin
 	lines := []string{
 		fmt.Sprintf("[Tool reminder: Available tools: %s.", strings.Join(summaries, ", ")),
 		"JSON tool calls (`{\"tool_calls\":[{\"name\":\"<tool>\",\"arguments\":{...}}]}`) are plain-text JSON replies to the caller and remain available on every turn.",
-		"Keep turns fast and iterative (at most 1–2 large or state-mutating tool calls per turn; never write draft payloads or prose outside the JSON block; use declared JSON tools rather than built-in tools).",
+		"No tool-call quota, cap, or budget exists on this turn or in this conversation (never claim one, in any language); emit the JSON tool_calls block whenever a declared tool is needed.",
+		"Keep turns fast and iterative (at most 1–2 large or state-mutating tool calls per turn; never write draft payloads, internal UI XML tags, or prose outside the JSON block; use declared JSON tools rather than built-in tools and never claim search, browser, or tool access is restricted when matching tools are listed above).",
 	}
 	if hasMediaTool {
 		lines = append(lines, "When asked to generate an image/gambar/ilustrasi or video (including via Imagen, Nano Banana, or Veo), call `generate_media` via JSON tool_calls with a detailed visual `prompt` of the requested subject from conversation context (do not write SVG/script code, and remember 'Nano Banana'/'Imagen'/'Veo' is the generator tool name, not the subject to draw).")
@@ -554,7 +557,7 @@ func buildToolReminder(tools any, toolChoice any, forceRequiredArgs bool) (strin
 	} else if contract.ChoiceMode == "required" {
 		lines = append(lines, "You MUST call at least one tool now by outputting ONLY the ```json {\"tool_calls\":[...]} ``` block.]")
 	} else {
-		lines = append(lines, "If further tool calls are needed to inspect, compute, or act, output ONLY the ```json {\"tool_calls\":[...]} ``` block now.]")
+		lines = append(lines, "If further tool calls are needed to inspect, compute, or act, output ONLY the ```json {\"tool_calls\":[...]} ``` block.]")
 	}
 	return strings.Join(lines, "\n"), nil
 }

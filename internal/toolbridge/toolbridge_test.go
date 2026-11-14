@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/gemini"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
 )
 
@@ -667,5 +668,88 @@ func TestSafeStreamablePrefixAllowsMarkdownCodeBlocksAndLinks(t *testing.T) {
 	got := SafeStreamablePrefix(mdReview)
 	if got == "" || !strings.Contains(got, "function isFreeTierCliGateError") {
 		t.Fatalf("expected SafeStreamablePrefix to stream markdown with JS code blocks and braces, got len=%d: %q", len(got), got)
+	}
+}
+
+func TestToolInstructionsForbidElicitationsAndFalseSearchRestrictionClaims(t *testing.T) {
+	instr, err := BuildToolInstructions(sampleTools(), "auto")
+	if err != nil {
+		t.Fatalf("BuildToolInstructions: %v", err)
+	}
+	for _, mustContain := range []string{
+		"<ElicitationsGroup>",
+		"<Elicitation>",
+		"*search*",
+		"*read_page*",
+		"browser_*",
+		"agents_find_tool",
+	} {
+		if !strings.Contains(instr, mustContain) {
+			t.Fatalf("expected BuildToolInstructions to contain %q, got:\n%s", mustContain, instr)
+		}
+	}
+	choices := []any{
+		"auto",
+		"required",
+		map[string]any{"type": "function", "function": map[string]any{"name": "read_file"}},
+	}
+	for _, toolsVariant := range []any{sampleTools(), AugmentToolsWithMediaGenerator(sampleTools(), "auto")} {
+		for _, ch := range choices {
+			for _, buildFn := range []func(any, any) (string, error){BuildToolReminder, BuildContinuationToolReminder} {
+				rem, err := buildFn(toolsVariant, ch)
+				if err != nil {
+					t.Fatalf("buildToolReminder(%v): %v", ch, err)
+				}
+				if !strings.HasSuffix(rem, "block.]") {
+					t.Fatalf("expected reminder to end with 'block.]' for harnessReminderRe parity, got:\n%s", rem)
+				}
+				if strings.Contains(rem, "<ElicitationsGroup") || strings.Contains(rem, "<Elicitation") {
+					t.Fatalf("expected reminder not to mention Elicitation XML tags, got:\n%s", rem)
+				}
+				cleanTxt, _ := gemini.SanitizeCandidateTextAndThoughts(rem+"\n\nVisible answer.", "", true)
+				if cleanTxt != "Visible answer." {
+					t.Fatalf("expected echoed reminder to be 100%% stripped, got %q from reminder:\n%s", cleanTxt, rem)
+				}
+			}
+		}
+	}
+}
+
+// TestIsFabricatedToolLimitClaimDetectsInventedBudgets locks in the fix for the
+// recurring "tool call limit / 0 remaining" hallucination: Gemini Web sometimes
+// answers that it has no tool-call budget left (in English or in Persian) and
+// stops calling tools, even though the bridge never publishes such a quota.
+func TestIsFabricatedToolLimitClaimDetectsInventedBudgets(t *testing.T) {
+	positives := []string{
+		"I have reached the tool-call limit for this turn (0 remaining).",
+		"In this turn the session tool calls remaining are 0, so no command ran.",
+		"`0 tool calls remaining` in this session.",
+		"Tool call budget is exhausted; I cannot run bash.",
+		"Tool-call quota exceeded for this conversation.",
+		"به دلیل پایان سقف فراخوانی ابزار در همین نوبت (`0 remaining`)، هنوز روی سرور وارد نشده است.",
+		"در این نوبت هم سقف فراخوانی ابزار از همان ابتدا بسته بود.",
+		"فراخوانی ابزار در این گفتگو به پایان رسیده است.",
+		"سهمیه ابزار تمام شده و دستوری اجرا نشد.",
+	}
+	for _, reply := range positives {
+		if !IsFabricatedToolLimitClaim(reply) {
+			t.Fatalf("expected fabricated tool-limit claim to be detected: %q", reply)
+		}
+		if _, err := InterpretReply(reply, sampleTools(), "auto"); err == nil || !(strings.Contains(err.Error(), "invented a tool-call quota") || strings.Contains(err.Error(), "refused the tool-calling protocol")) {
+			t.Fatalf("expected InterpretReply to reject the invented quota for %q, got err=%v", reply, err)
+		}
+	}
+
+	negatives := []string{
+		"Plain text answer without calling any tool.",
+		"کوکی‌های حساب چهارم دریافت شد و سرویس با ۳ حساب فعال است.",
+		"The 5h window is nested under the weekly allowance, so gsb caps effective remaining credits.",
+		"سهمیهٔ پنج‌ساعته ۲۳۱۰ از ۲۴۰۰ است و ریست می‌شود.",
+		"I read the file and found the bug; nothing else is needed.",
+	}
+	for _, reply := range negatives {
+		if IsFabricatedToolLimitClaim(reply) {
+			t.Fatalf("expected no fabricated tool-limit claim for: %q", reply)
+		}
 	}
 }
