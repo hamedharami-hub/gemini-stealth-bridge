@@ -1,8 +1,16 @@
 package gemini
 
 import (
+	"context"
+	"encoding/json"
+	"io"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
+	fhttp "github.com/bogdanfinn/fhttp"
 )
 
 func TestParseThinkingPolicyReadsUpstreamLevels(t *testing.T) {
@@ -207,5 +215,212 @@ func TestResolveModelLimitsCoversHydrogenThinking(t *testing.T) {
 	}
 	if lim.ContextWindow != 1048576 || lim.MaxOutput != 65536 {
 		t.Fatalf("limits = %+v", lim)
+	}
+}
+
+func TestParsePolicyModelAliasesAndAvailableModelsArgonSlot(t *testing.T) {
+	policy := []any{
+		"carbon_multi_ultra_pro_policy",
+		[]any{
+			[]any{
+				[]any{"", float64(8), false, "argon", "Argon", "4 Argon", nil, false, "Argon4p0", nil, false, "Argon4p0", "Code & analysis", []any{float64(2)}, nil, float64(2), "Thinking level"},
+				[]any{
+					[]any{float64(1), "Low", "Fast and efficient", false},
+					[]any{float64(4), "Medium", "Balanced depth", false},
+					[]any{float64(2), "High", "Extra thorough", false},
+				},
+				nil,
+				[]any{float64(1)},
+			},
+		},
+	}
+
+	gotAliases := ParsePolicyModelAliases(policy)
+	wantSlot8 := []string{"gemini-4-argon", "gemini-argon", "gemini-code-and-analysis"}
+	if !slices.Equal(gotAliases[8], wantSlot8) {
+		t.Fatalf("ParsePolicyModelAliases[8] = %v, want %v", gotAliases[8], wantSlot8)
+	}
+
+	// Build a full otAQ7b payload where field 15 calls slot 8 "Carbon" / "4 Carbon"
+	// while field 24 carries the Argon policy entry on modelNumber=8.
+	carbonRow := make([]any, 18)
+	carbonRow[0] = "95a4c0abcba24364"
+	carbonRow[1] = "Carbon"
+	carbonRow[11] = "Most complex work"
+	carbonRow[12] = "4 Carbon"
+	carbonRow[17] = float64(8)
+
+	pArr := make([]any, 25)
+	pArr[15] = []any{carbonRow}
+	pArr[16] = []any{float64(8)}
+	pArr[17] = []any{float64(19)}
+	pArr[24] = policy
+
+	payloadBytes, err := json.Marshal(pArr)
+	if err != nil {
+		t.Fatalf("marshal pArr: %v", err)
+	}
+	batchBytes, err := json.Marshal([][]any{{"wrb.fr", "otAQ7b", string(payloadBytes)}})
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+
+	doer := &stubGeminiDoer{
+		fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			body := ")]}'\n\n" + string(batchBytes) + "\n"
+			return &fhttp.Response{
+				StatusCode: 200,
+				Header:     fhttp.Header{},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		},
+	}
+	pool := transport.NewPool(transport.PoolOptions{
+		ClientConfig: transport.ClientConfig{CustomDoer: doer},
+		MaxSessions:  2,
+	})
+	ac := NewAccountClient("acct_argon", "SAPISID=sap1; __Secure-1PSID=p1", "", pool, nil)
+	ac.SetTokens("at_valid", "bl_valid", "fsid_1")
+
+	res, err := ac.AvailableModels(context.Background(), true)
+	if err != nil {
+		t.Fatalf("AvailableModels failed: %v", err)
+	}
+	if len(res.Models) != 1 {
+		t.Fatalf("expected 1 model, got %d", len(res.Models))
+	}
+	m := res.Models[0]
+	if m.ModelID != "95a4c0abcba24364" || m.ModelName != "gemini-4-carbon" {
+		t.Fatalf("unexpected model entry: %+v", m)
+	}
+	wantCombinedAliases := []string{
+		"gemini-carbon",
+		"gemini-most-complex-work",
+		"gemini-4-argon",
+		"gemini-argon",
+		"gemini-code-and-analysis",
+	}
+	if !slices.Equal(m.Aliases, wantCombinedAliases) {
+		t.Fatalf("Aliases = %v, want %v", m.Aliases, wantCombinedAliases)
+	}
+	for _, wanted := range []string{
+		"gemini-4-argon",
+		"gemini-argon",
+		"gemini-code-and-analysis",
+		"gsb/gemini-4-argon@think=low",
+		"gemini-4-carbon",
+		"gemini-carbon",
+	} {
+		if !MatchesModel(m, wanted) {
+			t.Fatalf("MatchesModel(%q) = false, want true", wanted)
+		}
+	}
+}
+
+func TestParsePolicyModelAliasesNoDoublePrefixAndNoAmbiguousCollisions(t *testing.T) {
+	if got := policyAliasSlug("Gemini 4 Argon"); got != "gemini-4-argon" {
+		t.Fatalf("policyAliasSlug('Gemini 4 Argon') = %q, want 'gemini-4-argon'", got)
+	}
+	if got := policyAliasSlug("Gemini_Argon"); got != "gemini-argon" {
+		t.Fatalf("policyAliasSlug('Gemini_Argon') = %q, want 'gemini-argon'", got)
+	}
+	if got := policyAliasSlug("Gemini"); got != "" {
+		t.Fatalf("policyAliasSlug('Gemini') = %q, want empty", got)
+	}
+
+	// Both modelNumber 1 and modelNumber 8 share "Code & analysis" at index 12 and "Pro" at index 4;
+	// ambiguous slugs must be dropped from both, while "Gemini 4 Argon" becomes "gemini-4-argon" without double prefix.
+	policy := []any{
+		"ambiguous_policy",
+		[]any{
+			[]any{
+				[]any{"", float64(1), false, "default", "Pro", "3.1 Pro", nil, false, nil, nil, false, nil, "Code & analysis"},
+				[]any{[]any{float64(1), "Low"}},
+			},
+			[]any{
+				[]any{"", float64(8), false, "argon", "Pro", "Gemini 4 Argon", nil, false, nil, nil, false, nil, "Code & analysis"},
+				[]any{[]any{float64(1), "Low"}, []any{float64(2), "High"}},
+			},
+		},
+	}
+
+	gotAliases := ParsePolicyModelAliases(policy)
+	want1 := []string{"gemini-3.1-pro", "gemini-default"}
+	want8 := []string{"gemini-4-argon", "gemini-argon"}
+	if !slices.Equal(gotAliases[1], want1) {
+		t.Fatalf("gotAliases[1] = %v, want %v", gotAliases[1], want1)
+	}
+	if !slices.Equal(gotAliases[8], want8) {
+		t.Fatalf("gotAliases[8] = %v, want %v", gotAliases[8], want8)
+	}
+
+	// Verify AvailableModels:
+	// 1) Row 0 has modelNumber=8 -> receives "gemini-4-argon" ONLY (not "gemini-argon", because Row 1 claims "gemini-argon"!)
+	// 2) Row 1 has category="Argon" (ModelName="gemini-argon") and NO md[17]/md[9] (modelNumKnown=false) -> must NOT receive policyAliases[1]!
+	row0 := make([]any, 18)
+	row0[0] = "95a4c0abcba24364"
+	row0[1] = "Carbon"
+	row0[11] = "Most complex work"
+	row0[12] = "4 Carbon"
+	row0[17] = float64(8)
+
+	row1NoNum := make([]any, 13)
+	row1NoNum[0] = "1111222233334444"
+	row1NoNum[1] = "Argon"
+	row1NoNum[11] = "Legacy Argon"
+	row1NoNum[12] = "Argon"
+
+	pArr := make([]any, 25)
+	pArr[15] = []any{row0, row1NoNum}
+	pArr[16] = []any{float64(8)}
+	pArr[17] = []any{float64(19)}
+	pArr[24] = policy
+
+	payloadBytes, err := json.Marshal(pArr)
+	if err != nil {
+		t.Fatalf("marshal pArr: %v", err)
+	}
+	batchBytes, err := json.Marshal([][]any{{"wrb.fr", "otAQ7b", string(payloadBytes)}})
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+
+	doer := &stubGeminiDoer{
+		fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			return &fhttp.Response{
+				StatusCode: 200,
+				Header:     fhttp.Header{},
+				Body:       io.NopCloser(strings.NewReader(")]}'\n\n" + string(batchBytes) + "\n")),
+			}, nil
+		},
+	}
+	pool := transport.NewPool(transport.PoolOptions{
+		ClientConfig: transport.ClientConfig{CustomDoer: doer},
+		MaxSessions:  2,
+	})
+	ac := NewAccountClient("acct_collision", "SAPISID=sap1; __Secure-1PSID=p1", "", pool, nil)
+	ac.SetTokens("at_valid", "bl_valid", "fsid_1")
+
+	res, err := ac.AvailableModels(context.Background(), true)
+	if err != nil {
+		t.Fatalf("AvailableModels failed: %v", err)
+	}
+	if len(res.Models) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(res.Models))
+	}
+	// Row 0 must have gemini-4-argon, but NOT gemini-argon (owned by Row 1) and NOT gemini-code-and-analysis / gemini-pro (ambiguous).
+	if !slices.Contains(res.Models[0].Aliases, "gemini-4-argon") {
+		t.Fatalf("expected row0 to have alias gemini-4-argon, got %v", res.Models[0].Aliases)
+	}
+	for _, forbidden := range []string{"gemini-argon", "gemini-code-and-analysis", "gemini-pro"} {
+		if slices.Contains(res.Models[0].Aliases, forbidden) {
+			t.Fatalf("row0 must not claim colliding/ambiguous alias %q, got %v", forbidden, res.Models[0].Aliases)
+		}
+	}
+	// Row 1 (no md[17]/md[9]) must NOT inherit policyAliases[1] ("gemini-3.1-pro", "gemini-default").
+	for _, forbidden := range []string{"gemini-3.1-pro", "gemini-default"} {
+		if slices.Contains(res.Models[1].Aliases, forbidden) {
+			t.Fatalf("row1 without modelNumber must not inherit policyAliases[1] (%q), got %v", forbidden, res.Models[1].Aliases)
+		}
 	}
 }

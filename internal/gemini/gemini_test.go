@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/cookies"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/toolbridge"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
 	fhttp "github.com/bogdanfinn/fhttp"
 	"io"
@@ -622,5 +623,108 @@ func TestExtractStreamEnvelopesSingleArrayNoNewlines(t *testing.T) {
 	pEnd, err := ParseFrameLine(envs[0])
 	if err != nil || pEnd == nil || !pEnd.StreamEnd {
 		t.Fatalf("expected ['di',...] to mark StreamEnd=true, got %+v err=%v", pEnd, err)
+	}
+}
+
+func TestSanitizeCandidateStripsElicitationsGroupNonStreamStreamingAndTruncatedDone(t *testing.T) {
+	// 1. Non-stream (done=true): full <ElicitationsGroup> block + standalone <Elicitation/> + orphan close tag
+	fullRaw := "پاسخ دقیق شما آماده است.\n\n<ElicitationsGroup message=\"قدم بعدی چیست؟\">\n  <Elicitation label=\"بررسی گارانتی\" query=\"وضعیت گارانتی را بررسی کن\"/>\n  <Elicitation label=\"تماس با پشتیبانی\" query=\"شماره پشتیبانی سامسونگ\"/>\n</ElicitationsGroup>\n<Elicitation label=\"تکی\" query=\"تست\"/>\n</ElicitationsGroup>   \n"
+	gotText, _ := sanitizeCandidateTextAndThoughts(fullRaw, "", true)
+	if gotText != "پاسخ دقیق شما آماده است." {
+		t.Fatalf("non-stream sanitization failed: got %q", gotText)
+	}
+
+	// 2. Multi-chunk streaming (!done across 3 intermediate chunks + final done=true chunk)
+	baseAnswer := "آدرس رسمی پورتال تعمیرات پیدا شد."
+	chunks := []struct {
+		raw  string
+		done bool
+	}{
+		{baseAnswer + "\n\n<Elic", false},
+		{baseAnswer + "\n\n<ElicitationsGroup message=\"چه کاری انجام دهیم؟\"><Elicitation label=\"مشاهده سایت\"", false},
+		{baseAnswer + "\n\n<ElicitationsGroup message=\"چه کاری انجام دهیم؟\"><Elicitation label=\"مشاهده سایت\" query=\"باز کن\"/></ElicitationsGr", false},
+		{baseAnswer + "\n\n<ElicitationsGroup message=\"چه کاری انجام دهیم؟\"><Elicitation label=\"مشاهده سایت\" query=\"باز کن\"/></ElicitationsGroup>", true},
+	}
+	for i, ch := range chunks {
+		txt, _ := sanitizeCandidateTextAndThoughts(ch.raw, "", ch.done)
+		if txt != baseAnswer {
+			t.Fatalf("streaming chunk %d (done=%v) leaked or altered text: got %q, want %q", i, ch.done, txt, baseAnswer)
+		}
+	}
+
+	// Also verify rune-by-rune streaming never leaks a single character of the tag
+	fullStream := baseAnswer + "\n\n<ElicitationsGroup message=\"پیشنهاد\"><Elicitation label=\"بله\" query=\"بله\"/></ElicitationsGroup>"
+	runes := []rune(fullStream)
+	tagFirstRune := len([]rune(baseAnswer+"\n\n")) + 1 // right when '<' arrives
+	for i := 1; i <= len(runes); i++ {
+		partial := string(runes[:i])
+		txt, _ := sanitizeCandidateTextAndThoughts(partial, "", false)
+		if strings.Contains(strings.ToLower(txt), "elicitation") || strings.Contains(txt, "<") {
+			t.Fatalf("rune %d leaked tag fragment: %q", i, txt)
+		}
+		if i >= tagFirstRune && txt != baseAnswer {
+			t.Fatalf("rune %d unexpected text while streaming tag: got %q, want %q", i, txt, baseAnswer)
+		}
+	}
+
+	// 3. Unclosed/truncated <ElicitationsGroup> and <Elicitation at stream end (done=true)
+	truncatedGroup := baseAnswer + "\n\n<ElicitationsGroup message=\"ناتمام\"><Elicitation label=\"گزینه اول\""
+	gotTrunc, _ := sanitizeCandidateTextAndThoughts(truncatedGroup, "", true)
+	if gotTrunc != baseAnswer {
+		t.Fatalf("truncated group on done=true leaked: got %q, want %q", gotTrunc, baseAnswer)
+	}
+
+	truncatedSingle := baseAnswer + "\n<Elicitation label=\"تکی ناتمام\""
+	gotTruncSingle, _ := sanitizeCandidateTextAndThoughts(truncatedSingle, "", true)
+	if gotTruncSingle != baseAnswer {
+		t.Fatalf("truncated single tag on done=true leaked: got %q, want %q", gotTruncSingle, baseAnswer)
+	}
+
+	// 4. Nested <ElicitationsGroup>, closing tag with attributes, and paired <Elicitation>...</Elicitation>
+	nestedAndPaired := "شروع متن سالم. <ElicitationsGroup id=\"outer\">بیرونی ۱<ElicitationsGroup id=\"inner\"><Elicitation label=\"الف\">گزینه الف</Elicitation attr=\"1\"></ElicitationsGroup extra=\"true\">بیرونی ۲</ElicitationsGroup><Elicitation label=\"تکی\"/> ادامه متن سالم. <Elicitation label=\"جفت\">متن دکمه</Elicitation>"
+	gotNested, _ := sanitizeCandidateTextAndThoughts(nestedAndPaired, "", true)
+	if gotNested != "شروع متن سالم.  ادامه متن سالم." {
+		t.Fatalf("nested/paired elicitation strip failed: got %q", gotNested)
+	}
+
+	// 5. Unclosed <ElicitationsGroup> followed by real Persian prose must NEVER eat user prose on done=true,
+	//    while still holding back the open block during streaming (!done).
+	orphanWithPersianTail := "مقدمه پاسخ.\n<ElicitationsGroup message=\"پیشنهاد\">\nمتن فارسی مهم کاربر که در ادامه آمده و هرگز نباید حذف شود."
+	gotStreamingOrphan, _ := sanitizeCandidateTextAndThoughts(orphanWithPersianTail, "", false)
+	if gotStreamingOrphan != "مقدمه پاسخ." {
+		t.Fatalf("expected !done to hold back open <ElicitationsGroup block, got %q", gotStreamingOrphan)
+	}
+	gotDoneOrphan, _ := sanitizeCandidateTextAndThoughts(orphanWithPersianTail, "", true)
+	wantDoneOrphan := "مقدمه پاسخ.\n\nمتن فارسی مهم کاربر که در ادامه آمده و هرگز نباید حذف شود."
+	if gotDoneOrphan != wantDoneOrphan {
+		t.Fatalf("done=true swallowed Persian prose after orphan <ElicitationsGroup: got %q, want %q", gotDoneOrphan, wantDoneOrphan)
+	}
+
+	// 6. Echoed BuildToolReminder / BuildContinuationToolReminder output is 100% stripped by sanitizeCandidateTextAndThoughts.
+	tools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": "web_search",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"q": map[string]any{"type": "string"}},
+					"required":   []any{"q"},
+				},
+			},
+		},
+	}
+	for _, choice := range []any{"auto", "required", map[string]any{"type": "function", "function": map[string]any{"name": "web_search"}}} {
+		rem, err := toolbridge.BuildToolReminder(tools, choice)
+		if err != nil {
+			t.Fatalf("BuildToolReminder(%v): %v", choice, err)
+		}
+		echoed := rem + "\n\nپاسخ نهایی بدون نشت یادآور."
+		if gotStream, _ := sanitizeCandidateTextAndThoughts(rem[:len(rem)/2], "", false); gotStream != "" {
+			t.Fatalf("expected partial echoed Tool reminder to be held back while streaming, got %q", gotStream)
+		}
+		if gotClean, _ := sanitizeCandidateTextAndThoughts(echoed, "", true); gotClean != "پاسخ نهایی بدون نشت یادآور." {
+			t.Fatalf("expected echoed Tool reminder (%v) to be completely stripped, got %q", choice, gotClean)
+		}
 	}
 }

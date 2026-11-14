@@ -160,8 +160,17 @@ var (
 			"(?:final\\s+answer|answer|response|最终答案|最終答案|最终回答|最終回答|回答|答案|최종\\s*답변|답변)" +
 			"(?:\\*\\*|__)?\\s*[:：]\\s*",
 	)
-	harnessReminderRe = regexp.MustCompile(`(?is)^\s*\[(?:Harness|Tool) reminder:(?:[\s\S]*?block\.\]|[^\]\n]*\])\s*`)
-	assistantPrefixRe = regexp.MustCompile(`(?i)^\s*Assistant:\s*`)
+	harnessReminderRe         = regexp.MustCompile(`(?is)^\s*\[(?:Harness|Tool) reminder:(?:[\s\S]*?block\.\]|[^\]\n]*\])\s*`)
+	assistantPrefixRe         = regexp.MustCompile(`(?i)^\s*Assistant:\s*`)
+	elicitationGroupOpenRe    = regexp.MustCompile(`(?is)<ElicitationsGroup\b[^>]*>`)
+	closedElicitationsGroupRe = regexp.MustCompile(`(?is)<ElicitationsGroup\b[^>]*>[\s\S]*?</ElicitationsGroup\b[^>]*>`)
+	openElicitationsGroupRe   = regexp.MustCompile(`(?is)<ElicitationsGroup\b[\s\S]*$`)
+	selfClosingElicitationRe  = regexp.MustCompile(`(?is)<Elicitation\b[^>]*/>`)
+	elicitationOpenTagRe      = regexp.MustCompile(`(?is)<Elicitation\b[^>]*>`)
+	closedElicitationPairRe   = regexp.MustCompile(`(?is)<Elicitation\b[^>]*>.*?</Elicitation\b[^>]*>`)
+	singleElicitationTagRe    = regexp.MustCompile(`(?is)<Elicitation\b[^>]*/?>`)
+	orphanElicitationCloseRe  = regexp.MustCompile(`(?is)</?ElicitationsGroup\b[^>]*>|</Elicitation\b[^>]*>`)
+	trailingUnclosedElicTagRe = regexp.MustCompile(`(?is)</?(?:ElicitationsGroup\b[^>]*|Elicitation\b[^>]*|Elicitations[A-Za-z]*)$`)
 )
 
 const (
@@ -213,6 +222,137 @@ func asciiHasPrefixFold(s, lowerPrefix string) bool {
 		}
 	}
 	return true
+}
+
+func mayContainElicitationTag(s string) bool {
+	for off := 0; off < len(s); {
+		idx := strings.IndexByte(s[off:], '<')
+		if idx < 0 {
+			return false
+		}
+		rest := s[off+idx+1:]
+		if strings.HasPrefix(rest, "/") {
+			rest = rest[1:]
+		}
+		if asciiHasPrefixFold(rest, "elicitation") {
+			return true
+		}
+		off += idx + 1
+	}
+	return false
+}
+
+func isPartialElicitationTagPrefix(tail string) bool {
+	if tail == "" || tail[0] != '<' {
+		return false
+	}
+	rest := tail[1:]
+	if strings.HasPrefix(rest, "/") {
+		rest = rest[1:]
+	}
+	if rest == "" {
+		return true
+	}
+	nameEnd := 0
+	for nameEnd < len(rest) {
+		c := rest[nameEnd]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			nameEnd++
+		} else {
+			break
+		}
+	}
+	if nameEnd == 0 {
+		return false
+	}
+	tagLower := strings.ToLower(rest[:nameEnd])
+	if nameEnd == len(rest) {
+		return strings.HasPrefix("elicitationsgroup", tagLower)
+	}
+	if tagLower != "elicitation" && tagLower != "elicitationsgroup" {
+		return false
+	}
+	sep := rest[nameEnd]
+	return sep == ' ' || sep == '\t' || sep == '\r' || sep == '\n' || sep == '/'
+}
+
+func stripInnermostPairedTag(text string, pairRe, openRe *regexp.Regexp) (string, bool) {
+	changed := false
+	for pairRe.MatchString(text) {
+		m := pairRe.FindStringIndex(text)
+		if len(m) != 2 {
+			break
+		}
+		span := text[m[0]:m[1]]
+		opens := openRe.FindAllStringIndex(span, -1)
+		start := m[0]
+		if len(opens) > 1 {
+			start = m[0] + opens[len(opens)-1][0]
+		}
+		text = text[:start] + text[m[1]:]
+		changed = true
+	}
+	return text, changed
+}
+
+func stripElicitationTags(text string, done bool) string {
+	if strings.IndexByte(text, '<') < 0 {
+		return text
+	}
+	hadLeadingWS := len(text) > 0 && (text[0] == ' ' || text[0] == '\t' || text[0] == '\r' || text[0] == '\n')
+	trimmedAny := false
+	if mayContainElicitationTag(text) {
+		if next, ok := stripInnermostPairedTag(text, closedElicitationsGroupRe, elicitationGroupOpenRe); ok {
+			text = next
+			trimmedAny = true
+		}
+		if selfClosingElicitationRe.MatchString(text) {
+			text = selfClosingElicitationRe.ReplaceAllString(text, "")
+			trimmedAny = true
+		}
+		if next, ok := stripInnermostPairedTag(text, closedElicitationPairRe, elicitationOpenTagRe); ok {
+			text = next
+			trimmedAny = true
+		}
+		if !done {
+			// Hold back an unclosed <ElicitationsGroup ... block while streaming so
+			// inner attributes/children never leak mid-flight.
+			if loc := openElicitationsGroupRe.FindStringIndex(text); len(loc) == 2 {
+				text = strings.TrimRight(text[:loc[0]], " \t\r\n")
+				trimmedAny = true
+			}
+		}
+		if singleElicitationTagRe.MatchString(text) {
+			text = singleElicitationTagRe.ReplaceAllString(text, "")
+			trimmedAny = true
+		}
+		if orphanElicitationCloseRe.MatchString(text) {
+			text = orphanElicitationCloseRe.ReplaceAllString(text, "")
+			trimmedAny = true
+		}
+		if loc := trailingUnclosedElicTagRe.FindStringIndex(text); len(loc) == 2 {
+			text = strings.TrimRight(text[:loc[0]], " \t\r\n")
+			trimmedAny = true
+		}
+		if trimmedAny {
+			if !hadLeadingWS {
+				text = strings.TrimLeft(text, " \t\r\n")
+			}
+			text = strings.TrimRight(text, " \t\r\n")
+			if strings.TrimSpace(text) == "" {
+				return ""
+			}
+		}
+	}
+	if !done {
+		if lastLt := strings.LastIndexByte(text, '<'); lastLt >= 0 {
+			tail := text[lastLt:]
+			if strings.IndexByte(tail, '>') < 0 && isPartialElicitationTagPrefix(tail) {
+				text = strings.TrimRight(text[:lastLt], " \t\r\n")
+			}
+		}
+	}
+	return text
 }
 
 func mayContainInlineThinkTag(s string) bool {
@@ -339,10 +479,11 @@ func sanitizeCandidateTextAndThoughts(text, thoughts string, done bool) (string,
 	trimmed := strings.TrimLeft(text, " \t\r\n")
 	lowerTrimmed := utf8SafeLowerHead(trimmed, 48)
 
-	// 2. If streaming (!done), hold back partial opening prefixes of <think>, <thinking>, <thought>, ```python?code_, [Harness reminder:, Assistant:, or multilingual thinking headers
+	// 2. If streaming (!done), hold back partial opening prefixes of <think>, <thinking>, <thought>, <ElicitationsGroup>, <Elicitation>, ```python?code_, [Harness reminder:, Assistant:, or multilingual thinking headers
 	if !done && trimmed != "" && utf8.RuneCountInString(trimmed) < 32 && utf8.ValidString(lowerTrimmed) {
 		for _, prefix := range []string{
 			"<think>", "<thinking>", "<thought>",
+			"<elicitationsgroup", "</elicitationsgroup", "<elicitation", "</elicitation",
 			"```thinking", "```thought", "```python?code_", "```text?code_",
 			"thinking process:", "**thinking process", "### thinking process",
 			"thought process:", "**thought process", "### thought process",
@@ -398,7 +539,7 @@ func sanitizeCandidateTextAndThoughts(text, thoughts string, done bool) (string,
 				// whole answer is rare; treat the text as content if it has
 				// sentence-like prose after the marker's first line.
 				if firstNL := strings.IndexByte(inner, '\n'); firstNL >= 0 && strings.TrimSpace(inner[firstNL+1:]) != "" {
-					return text, joinThoughts(thoughts, extraThoughts)
+					return stripElicitationTags(text, done), joinThoughts(thoughts, extraThoughts)
 				}
 			}
 			appendThought(inner)
@@ -426,6 +567,7 @@ func sanitizeCandidateTextAndThoughts(text, thoughts string, done bool) (string,
 		text = restText
 	}
 
+	text = stripElicitationTags(text, done)
 	return text, joinThoughts(thoughts, extraThoughts)
 }
 

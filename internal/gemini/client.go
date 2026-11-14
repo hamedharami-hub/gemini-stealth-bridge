@@ -900,7 +900,11 @@ func (ac *AccountClient) AvailableModels(ctx context.Context, force bool) (*Avai
 	capacity, capacityField := ComputeCapacity(tierFlags, capFlags)
 
 	models := make([]ModelInfo, 0, len(rawModels))
-	thinkingPolicy := ParseThinkingPolicy(payloadAt(pArr, 24))
+	modelNumKnown := make([]bool, 0, len(rawModels))
+	modelNumCounts := make(map[int]int, len(rawModels))
+	rawPolicy := payloadAt(pArr, 24)
+	thinkingPolicy := ParseThinkingPolicy(rawPolicy)
+	policyAliases := ParsePolicyModelAliases(rawPolicy)
 	for _, mdAny := range rawModels {
 		md, ok := mdAny.([]any)
 		if !ok || len(md) == 0 {
@@ -926,10 +930,16 @@ func (ac *AccountClient) AvailableModels(ctx context.Context, force bool) (*Avai
 			description = stringAt(md, 2)
 		}
 		modelNumber := 1
+		numKnown := false
 		if n, ok := intAt(md, 17); ok {
 			modelNumber = n
+			numKnown = true
 		} else if n, ok := intAt(md, 9); ok {
 			modelNumber = n
+			numKnown = true
+		}
+		if numKnown {
+			modelNumCounts[modelNumber]++
 		}
 
 		modelName, aliases := registryModelNames(modelID, category, displayName, description)
@@ -953,6 +963,39 @@ func (ac *AccountClient) AvailableModels(ctx context.Context, force bool) (*Avai
 			ThinkingLevels:      thinkingPolicy[modelNumber],
 			ThinkingPolicyKnown: len(thinkingPolicy) > 0,
 		})
+		modelNumKnown = append(modelNumKnown, numKnown)
+	}
+
+	if len(policyAliases) > 0 {
+		claimed := make(map[string]bool, len(models)*4)
+		for _, m := range models {
+			if m.ModelName != "" {
+				claimed[strings.ToLower(m.ModelName)] = true
+			}
+			for _, al := range m.Aliases {
+				if al != "" {
+					claimed[strings.ToLower(al)] = true
+				}
+			}
+			for _, dk := range DocumentedModelKeys(m) {
+				if dk != "" {
+					claimed[strings.ToLower(dk)] = true
+				}
+			}
+		}
+		for i := range models {
+			if !modelNumKnown[i] || modelNumCounts[models[i].ModelNumber] != 1 {
+				continue
+			}
+			for _, pa := range policyAliases[models[i].ModelNumber] {
+				key := strings.ToLower(strings.TrimSpace(pa))
+				if key == "" || claimed[key] {
+					continue
+				}
+				claimed[key] = true
+				models[i].Aliases = append(models[i].Aliases, pa)
+			}
+		}
 	}
 
 	result := &AvailableModelsResult{
