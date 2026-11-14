@@ -315,6 +315,10 @@ func TestApologyDetectionAndGenuineQuotes(t *testing.T) {
 
 func TestThinkingLevelMappingAndToolCalling(t *testing.T) {
 	srv, acct := newTestHarness(false, false)
+	// Pin the daemon default so the nil-effort expectation below does not depend
+	// on the ambient ~/.gemini-stealth-bridge/config.env of the host running the
+	// tests (the service there sets BRIDGE_DEFAULT_THINKING=medium).
+	srv.Cfg.DefaultThinking = gemini.ThinkingLevels["low"]
 	var seenLevels []int
 	client := &mockUpstream{
 		streamFn: func(ctx context.Context, prompt string, opts gemini.StreamOptions, onFrame func(update *gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
