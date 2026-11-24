@@ -242,6 +242,11 @@ var persianNormReplacer = strings.NewReplacer(
 	"ۀ", "ه",
 )
 
+var (
+	persianDisclaimerRe    = regexp.MustCompile(`(?:مدل\s+زبان(?:ی)?|هوش\s+مصنوعی\s+نوشتار\s*پایه|مولد\s+(?:نوشتار|متن))`)
+	persianRefusalActionRe = regexp.MustCompile(`(?:طراحی\s+نشده\s*ام|برنامه\s*ریزی\s+من\s+است|قابلیت\s+من\s+است|نمی\s*توانم|توانایی\s+[^\n]{0,30}ندارم|کمکی\s+کنم|کمک\s+کنم|کمک\s+در\s+این\s+مورد|قادر\s+به|مقدور\s+نیست|فراتر\s+از)`)
+)
+
 func normalizeErrorReplyText(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if strings.IndexByte(s, 0xd8) < 0 && strings.IndexByte(s, 0xd9) < 0 && strings.IndexByte(s, 0xda) < 0 && strings.IndexByte(s, 0xdb) < 0 {
@@ -279,6 +284,9 @@ func GeminiErrorReply(text string) string {
 		}
 	}
 	if geminiCannedRefusalRe.MatchString(t) {
+		return lower
+	}
+	if persianDisclaimerRe.MatchString(lower) && persianRefusalActionRe.MatchString(lower) {
 		return lower
 	}
 	return ""

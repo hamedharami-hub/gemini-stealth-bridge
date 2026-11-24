@@ -1430,11 +1430,11 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 						case <-time.After(100 * time.Millisecond):
 						case <-ctx.Done():
 						}
-						if len(fullPrompt) > 120000 {
+						if len(fullPrompt) > 80000 {
 							if compacted, extraOverflow, cErr := prompt.FlattenMessages(messages, toolsRaw, toolChoiceRaw, prompt.FlattenOptions{
 								StartIndex:      0,
-								MaxPromptChars:  100000,
-								MaxOldToolChars: 12000,
+								MaxPromptChars:  65000,
+								MaxOldToolChars: 8000,
 								AllowOverflow:   cfg.HistoryOffload,
 							}); cErr == nil {
 								curPrompt = appendErrorReplyRecoveryNote(compacted, hasTools)

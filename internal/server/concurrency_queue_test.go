@@ -370,9 +370,19 @@ func TestPersianTextGeneratorRefusalTriggersRecovery(t *testing.T) {
 		"من هوش مصنوعی نوشتارپایه هستم و این مورد فراتر از قابلیت من است.",
 		"من مدل زبان هستم و این مورد فراتر از چیزی است که برایش طراحی شده‌ام.",
 		"من فقط «هوش مصنوعی نوشتارپایه» هستم و نمی‌توانم در این مورد کمک کنم.",
+		"به‌عنوان مدل زبان، برای کمک در این مورد طراحی نشده‌ام.",
+		"به‌عنوان یک مدل زبانی، قادر به انجام این کار نیستم.",
 	} {
 		if got := gemini.GeminiErrorReply(refusal); got == "" {
 			t.Fatalf("expected GeminiErrorReply to detect Persian canned refusal %q, got empty", refusal)
+		}
+	}
+	for _, genuine := range []string{
+		"مدل زبان بزرگ چیست؟ مدل زبان بزرگ یک شبکه عصبی عمیق است که متن تولید می‌کند.",
+		"اینفوگرافیک آموزشی درباره تداخلات دارویی کلاریترومایسین و سیمواستاتین آماده شد.",
+	} {
+		if got := gemini.GeminiErrorReply(genuine); got != "" {
+			t.Fatalf("unexpected false-positive GeminiErrorReply(%q) = %q", genuine, got)
 		}
 	}
 }
