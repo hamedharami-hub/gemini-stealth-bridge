@@ -13,6 +13,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"log"
 	"math"
 	"mime"
 	"net/http"
@@ -266,6 +267,8 @@ func (s *Server) HandleGetMedia(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusBadGateway
 		if errors.Is(err, errMediaExpired) {
 			status = http.StatusNotFound
+		} else {
+			log.Printf("[media] GET /v1/media/%s (account=%s) failed: %v", id, entry.AccountID, err)
 		}
 		sendJSON(w, status, map[string]any{"error": map[string]any{"message": http.StatusText(status)}}, nil)
 		return

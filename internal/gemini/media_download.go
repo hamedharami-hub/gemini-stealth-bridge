@@ -12,6 +12,28 @@ import (
 
 const maxMediaDownloadBytes = 64 << 20
 
+// isFifeGoogleHost reports whether host is a Google FIFE authenticated media
+// redirect host such as lh3.google.com..lh6.google.com. Generated images on
+// lh3.googleusercontent.com redirect (302) to lh3.google.com/rd-gg/... so the
+// client can present its .google.com session cookies.
+func isFifeGoogleHost(host string) bool {
+	const prefix = "lh"
+	const suffix = ".google.com"
+	if !strings.HasPrefix(host, prefix) || !strings.HasSuffix(host, suffix) {
+		return false
+	}
+	digits := host[len(prefix) : len(host)-len(suffix)]
+	if len(digits) == 0 || len(digits) > 2 {
+		return false
+	}
+	for i := range len(digits) {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // mediaURL accepts only upstream media origins. Validate each hop before
 // constructing headers; redirects in either headers or bodies are untrusted.
 func mediaURL(raw string, base *url.URL) (*url.URL, bool) {
@@ -30,6 +52,7 @@ func mediaURL(raw string, base *url.URL) (*url.URL, bool) {
 	}
 	host := strings.ToLower(u.Hostname())
 	if host != "gemini.google.com" && host != "contribution.usercontent.google.com" &&
+		!isFifeGoogleHost(host) &&
 		host != "googleusercontent.com" && !strings.HasSuffix(host, ".googleusercontent.com") &&
 		host != "googlevideo.com" && !strings.HasSuffix(host, ".googlevideo.com") {
 		return nil, false

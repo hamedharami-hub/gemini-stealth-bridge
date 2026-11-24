@@ -322,6 +322,76 @@ func TestT1_1_3_DirectGoogleUserContentImageNoCookies(t *testing.T) {
 	}
 }
 
+func TestT1_1_3_GoogleUserContentRedirectsToLh3GoogleWithCookies(t *testing.T) {
+	cookie := "SAPISID=sap1; __Secure-1PSID=psid1"
+	doer := &e2eGeminiDoer{
+		fn: func(req *fhttp.Request, _ string) (*fhttp.Response, error) {
+			switch req.URL.Host {
+			case "lh3.googleusercontent.com":
+				if req.URL.Path == "/gg-dl/signed-final" {
+					return &fhttp.Response{
+						StatusCode: 200,
+						Header:     fhttp.Header{"Content-Type": []string{"image/jpeg"}},
+						Body:       io.NopCloser(bytes.NewReader([]byte("JPEGBYTES"))),
+					}, nil
+				}
+				return &fhttp.Response{
+					StatusCode: 302,
+					Header:     fhttp.Header{"Location": []string{"https://lh3.google.com/rd-gg/abc=s0-d"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			case "lh3.google.com":
+				if e2eHeaderGet(req.Header, "cookie") != cookie {
+					return &fhttp.Response{StatusCode: 403, Body: io.NopCloser(strings.NewReader("forbidden"))}, nil
+				}
+				return &fhttp.Response{
+					StatusCode: 302,
+					Header:     fhttp.Header{"Location": []string{"https://lh3.googleusercontent.com/gg-dl/signed-final"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+				}, nil
+			default:
+				return &fhttp.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("not found"))}, nil
+			}
+		},
+	}
+	ac := e2eNewAccountClient("a1", cookie, "", doer)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	data, ct, err := ac.DownloadMedia(ctx, "https://lh3.googleusercontent.com/gg-dl/abc=s0-d", "")
+	if err != nil {
+		t.Fatalf("DownloadMedia via lh3.google.com redirect failed: %v", err)
+	}
+	if string(data) != "JPEGBYTES" || ct != "image/jpeg" {
+		t.Fatalf("unexpected DownloadMedia result: data=%q ct=%q", string(data), ct)
+	}
+	reqs := doer.Recorded()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 3 hops, got %d: %+v", len(reqs), reqs)
+	}
+	if reqs[0].Cookie != "" {
+		t.Fatalf("hop 1 (lh3.googleusercontent.com) must not send cookies, got %q", reqs[0].Cookie)
+	}
+	if reqs[1].Cookie != cookie {
+		t.Fatalf("hop 2 (lh3.google.com) must send cookies, got %q", reqs[1].Cookie)
+	}
+	if reqs[2].Cookie != "" {
+		t.Fatalf("hop 3 (signed lh3.googleusercontent.com) must strip cookies, got %q", reqs[2].Cookie)
+	}
+
+	// Non-FIFE *.google.com hosts and spoofed suffixes must remain blocked.
+	for _, bad := range []string{
+		"https://mail.google.com/mail/u/0/",
+		"https://accounts.google.com/ServiceLogin",
+		"https://lh3.google.com.evil.com/img.jpg",
+		"https://lh999.google.com/rd-gg/abc",
+	} {
+		if _, ok := mediaURL(bad, nil); ok {
+			t.Fatalf("expected non-FIFE URL %q to be rejected by mediaURL", bad)
+		}
+	}
+}
+
 func TestT1_1_3_GoogleContributionVideoWithCookies(t *testing.T) {
 	doer := &e2eGeminiDoer{
 		fn: func(req *fhttp.Request, _ string) (*fhttp.Response, error) {
