@@ -192,6 +192,7 @@ var (
 	uiSectionTagRe            = regexp.MustCompile(`(?is)</?Section\b[^>]*/?>`)
 	uiElicitationsBlockRe     = regexp.MustCompile(`(?is)<Elicitations\b[^>]*>[\s\S]*?</Elicitations\b[^>]*>`)
 	uiElicitationsSelfRe      = regexp.MustCompile(`(?is)<Elicitations\b[^>]*/?>`)
+	geminiCiteMarkerRe        = regexp.MustCompile(`(?i)\[cite_(?:start|end)\]|\s*\[cite:\s*\d+(?:\s*,\s*\d+)*\]`)
 )
 
 const (
@@ -471,6 +472,27 @@ func uiAttrValue(tag, name string) string {
 	return strings.TrimSpace(rest[1 : 1+end])
 }
 
+// stripGeminiCiteMarkers removes Gemini Web's internal inline file/grounding
+// span markers ([cite_start], [cite_end], [cite: 1]) that have no renderer in
+// standard OpenAI-compatible chat clients.
+func stripGeminiCiteMarkers(text string, done bool) string {
+	if strings.IndexByte(text, '[') < 0 {
+		return text
+	}
+	if !done {
+		if last := strings.LastIndexByte(text, '['); last >= 0 {
+			tail := strings.ToLower(text[last:])
+			if strings.IndexByte(tail, ']') < 0 && (strings.HasPrefix("[cite_start]", tail) || strings.HasPrefix("[cite_end]", tail) || strings.HasPrefix("[cite:", tail) || strings.HasPrefix(tail, "[cite:")) {
+				text = strings.TrimRight(text[:last], " \t")
+			}
+		}
+	}
+	if strings.Contains(strings.ToLower(text), "[cite") {
+		text = geminiCiteMarkerRe.ReplaceAllString(text, "")
+	}
+	return text
+}
+
 func mayContainInlineThinkTag(s string) bool {
 	for off := 0; off < len(s); {
 		idxLt := strings.IndexByte(s[off:], '<')
@@ -686,6 +708,7 @@ func sanitizeCandidateTextAndThoughts(text, thoughts string, done bool) (string,
 
 	text = stripElicitationTags(text, done)
 	text = stripUIWidgetTags(text, done)
+	text = stripGeminiCiteMarkers(text, done)
 	return text, joinThoughts(thoughts, extraThoughts)
 }
 

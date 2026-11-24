@@ -1898,6 +1898,7 @@ func (s *Server) prepareGeneration(
 			return nil, lastErr
 		}
 		disabled := false
+		expired := false
 		for _, a := range accts {
 			if a == nil {
 				continue
@@ -1906,6 +1907,7 @@ func (s *Server) prepareGeneration(
 			q := a.Quarantined
 			r := a.QuarantineReason
 			disabled = disabled || a.Disabled
+			expired = expired || looksLikeAuthFailure(a.LastError) || isModelsAuthError(a.ModelsError)
 			a.mu.RUnlock()
 			if q {
 				return nil, transport.NewUpstreamError(fmt.Sprintf("all accounts are quarantined (last: %s)", r), 403, "account_banned", nil, nil)
@@ -1913,6 +1915,9 @@ func (s *Server) prepareGeneration(
 		}
 		if disabled {
 			return nil, transport.NewUpstreamError("no usable account: accounts are disabled", 403, "account_disabled", nil, nil)
+		}
+		if expired {
+			return nil, transport.NewUpstreamError("no usable account: all loaded sessions are expired — run `gsb --login <name>`", 401, "upstream_auth_error", nil, nil)
 		}
 		msg := "this endpoint requires a pool key (BRIDGE_API_KEY), a group key, or an account key; no usable account is loaded for this request"
 		if scope.AccountID != "" {

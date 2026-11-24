@@ -2877,3 +2877,72 @@ func TestSanitizeCandidateStripsWebUIWidgetTags(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeCandidateStripsGeminiCiteMarkers(t *testing.T) {
+	got, _ := sanitizeCandidateTextAndThoughts("[cite_start]HELLO_GSB_45[cite_end][cite: 1] and more [cite: 1, 2].", "", true)
+	if got != "HELLO_GSB_45 and more." {
+		t.Fatalf("expected cite markers stripped, got %q", got)
+	}
+	if streamGot, _ := sanitizeCandidateTextAndThoughts("HELLO_GSB_45 [cite: 1", "", false); streamGot != "HELLO_GSB_45" {
+		t.Fatalf("expected partial streaming cite tag held back, got %q", streamGot)
+	}
+}
+
+func TestEnsureBootstrappedFallsBackToLiveTokenWhenAppRedirectsWithoutOSID(t *testing.T) {
+	makeBatchOK := func() *fhttp.Response {
+		body := ")]}'\n\n[[\"wrb.fr\",\"otAQ7b\",\"[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[\\\"id1\\\",\\\"Hydrogen\\\"]]]\"]]\n"
+		return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(body))}
+	}
+	makeBatch1016 := func() *fhttp.Response {
+		body := ")]}'\n\n[[\"wrb.fr\",\"otAQ7b\",\"[null,null,null,null,null,null,null,null,null,null,null,null,null,null,1016]\"]]\n"
+		return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader(body))}
+	}
+
+	// Case 1: /app returns 302 ServiceLogin (missing OSID), but otAQ7b succeeds with existing SNlM0e -> session stays live.
+	var batchAlive atomic.Bool
+	batchAlive.Store(true)
+	doer := &stubGeminiDoer{
+		fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			if strings.Contains(req.URL.Path, "/batchexecute") {
+				if batchAlive.Load() {
+					return makeBatchOK(), nil
+				}
+				return makeBatch1016(), nil
+			}
+			if strings.Contains(req.URL.Path, "/RotateCookies") {
+				return &fhttp.Response{StatusCode: 200, Header: fhttp.Header{}, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+			}
+			return &fhttp.Response{
+				StatusCode: 302,
+				Header:     fhttp.Header{"Location": []string{"https://accounts.google.com/ServiceLogin?passive=1209600"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		},
+	}
+	pool := transport.NewPool(transport.PoolOptions{
+		ClientConfig: transport.ClientConfig{CustomDoer: doer},
+		MaxSessions:  2,
+	})
+	ac := NewAccountClient("legacy_pre_osid", "SAPISID=sap1; __Secure-1PSID=p1", "", pool, cookies.NewRotator())
+	ac.SetTokens("live_at", "live_bl", "live_fsid")
+	ac.mu.Lock()
+	ac.fromDiskAT = false
+	ac.bootstrappedAt = time.Now().Add(-30 * time.Minute)
+	ac.mu.Unlock()
+
+	if err := ac.PrewarmXSRF(context.Background()); err != nil {
+		t.Fatalf("expected PrewarmXSRF to keep live pre-OSID token active, got err: %v", err)
+	}
+	if ac.NeedsXSRFPrewarm(0) {
+		t.Fatal("expected NeedsXSRFPrewarm == false after live batch fallback verified token")
+	}
+
+	// Case 2: once otAQ7b also rejects with 1016, bootstrap failure must surface.
+	batchAlive.Store(false)
+	ac.mu.Lock()
+	ac.bootstrappedAt = time.Now().Add(-30 * time.Minute)
+	ac.mu.Unlock()
+	if err := ac.PrewarmXSRF(context.Background()); err == nil {
+		t.Fatal("expected PrewarmXSRF to fail when both /app and otAQ7b reject session")
+	}
+}

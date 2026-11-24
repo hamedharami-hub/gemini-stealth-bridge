@@ -919,14 +919,14 @@ func (s *Server) accountStatusMap(a *AccountState, now time.Time) map[string]any
 }
 
 func readJSONBody(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
-	const maxRequestBodyBytes = 32 * 1024 * 1024
+	const maxRequestBodyBytes = 40 * 1024 * 1024
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
 		sendJSON(w, 400, map[string]any{"error": map[string]any{"message": "invalid request body", "type": "invalid_request_error"}}, nil)
 		return nil, false
 	}
 	if len(raw) > maxRequestBodyBytes {
-		sendJSON(w, 413, map[string]any{"error": map[string]any{"message": "request body exceeds 32MB limit", "type": "invalid_request_error"}}, nil)
+		sendJSON(w, 413, map[string]any{"error": map[string]any{"message": "request body exceeds 40MB limit", "type": "invalid_request_error"}}, nil)
 		return nil, false
 	}
 	var body map[string]any
@@ -1026,8 +1026,10 @@ func (s *Server) BuildModelsPayload(models []gemini.ModelInfo) map[string]any {
 			"context_window":        ctxWin,
 			"max_completion_tokens": maxOut,
 			"max_output_tokens":     maxOut,
-			"reasoning":             isReasoning,
-			"supported_parameters":  suppParams,
+			"reasoning":                 isReasoning,
+			"supports_reasoning_effort": isReasoning,
+			"reasoning_efforts":         efforts,
+			"supported_parameters":      suppParams,
 			"architecture": map[string]any{
 				"modality":          "text+image->text",
 				"input_modalities":  []string{"text", "image"},

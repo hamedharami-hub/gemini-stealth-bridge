@@ -939,6 +939,45 @@ func (ac *AccountClient) bootstrapOnClient(ctx context.Context, sc *transport.St
 	return nil
 }
 
+// verifyLiveTokenViaBatch checks whether the already-known (at, bl, fSid) tokens
+// are still accepted by Gemini Web's otAQ7b RPC. Legacy pre-OSID sessions can
+// receive 302 ServiceLogin from GET /app while their rotated SID cookies and
+// SNlM0e token remain fully valid for batchexecute and StreamGenerate; falling
+// back to this check prevents falsely marking a live account as expired every
+// xsrfTTL (20m).
+func (ac *AccountClient) verifyLiveTokenViaBatch(ctx context.Context, sc *transport.StealthClient) bool {
+	ac.mu.RLock()
+	at, bl, fSid := ac.at, ac.bl, ac.fSid
+	ac.mu.RUnlock()
+	if at == "" || bl == "" || fSid == "" {
+		return false
+	}
+	res, err := ac.doBatchExec(ctx, sc, "otAQ7b", "[]")
+	if err != nil || res == nil || res.Status != 200 {
+		return false
+	}
+	entries := ParseBatch(res.Body)
+	p := findBatchPayload(entries, "otAQ7b")
+	if p == nil || isStatus1016(p) {
+		return false
+	}
+	if code := accountStatusCode(p); code != 0 && code != 1000 {
+		return false
+	}
+	pArr, ok := p.([]any)
+	if !ok || len(pArr) <= 15 {
+		return false
+	}
+	if rawModels, ok := pArr[15].([]any); !ok || len(rawModels) == 0 {
+		return false
+	}
+	ac.mu.Lock()
+	ac.fromDiskAT = false
+	ac.bootstrappedAt = time.Now()
+	ac.mu.Unlock()
+	return true
+}
+
 func (ac *AccountClient) ensureBootstrapped(ctx context.Context, sc *transport.StealthClient) error {
 	ac.mu.RLock()
 	at := ac.at
@@ -962,20 +1001,15 @@ func (ac *AccountClient) ensureBootstrapped(ctx context.Context, sc *transport.S
 	if at != "" && !fromDisk && !bootAt.IsZero() && age < xsrfTTL {
 		return nil
 	}
-	if fromDisk && at != "" && bl != "" && fSid != "" {
-		if res, err := ac.doBatchExec(ctx, sc, "otAQ7b", "[]"); err == nil && res != nil && res.Status == 200 {
-			entries := ParseBatch(res.Body)
-			p := findBatchPayload(entries, "otAQ7b")
-			if p != nil && !isStatus1016(p) {
-				ac.mu.Lock()
-				ac.fromDiskAT = false
-				ac.bootstrappedAt = time.Now()
-				ac.mu.Unlock()
-				return nil
-			}
-		}
+	if fromDisk && ac.verifyLiveTokenViaBatch(ctx, sc) {
+		return nil
 	}
-	return ac.bootstrapOnClient(ctx, sc)
+	err := ac.bootstrapOnClient(ctx, sc)
+	if err != nil && at != "" && bl != "" && fSid != "" && ac.verifyLiveTokenViaBatch(ctx, sc) {
+		log.Printf("[bootstrap] %s /app failed (%v), but existing SNlM0e token is still live on batchexecute (re-login with OSID cookies recommended)", ac.ID, err)
+		return nil
+	}
+	return err
 }
 
 // NeedsXSRFPrewarm reports whether the account has a live session whose SNlM0e
@@ -1014,20 +1048,14 @@ func (ac *AccountClient) PrewarmXSRF(ctx context.Context) error {
 	if at != "" && !fromDisk && !bootAt.IsZero() && time.Since(bootAt) < xsrfPrewarmAge {
 		return nil
 	}
-	if fromDisk && at != "" && bl != "" && fSid != "" {
-		if res, err := ac.doBatchExec(ctx, sess.Client, "otAQ7b", "[]"); err == nil && res != nil && res.Status == 200 {
-			entries := ParseBatch(res.Body)
-			p := findBatchPayload(entries, "otAQ7b")
-			if p != nil && !isStatus1016(p) {
-				ac.mu.Lock()
-				ac.fromDiskAT = false
-				ac.bootstrappedAt = time.Now()
-				ac.mu.Unlock()
-				return nil
-			}
-		}
+	if fromDisk && ac.verifyLiveTokenViaBatch(ctx, sess.Client) {
+		return nil
 	}
-	return ac.bootstrapOnClient(ctx, sess.Client)
+	bErr := ac.bootstrapOnClient(ctx, sess.Client)
+	if bErr != nil && at != "" && bl != "" && fSid != "" && ac.verifyLiveTokenViaBatch(ctx, sess.Client) {
+		return nil
+	}
+	return bErr
 }
 
 // RotateCookies runs the dual-path cookie rotation for this account and persists
