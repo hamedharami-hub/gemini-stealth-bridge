@@ -51,7 +51,8 @@ func mediaURL(raw string, base *url.URL) (*url.URL, bool) {
 		return nil, false
 	}
 	host := strings.ToLower(u.Hostname())
-	if host != "gemini.google.com" && host != "contribution.usercontent.google.com" &&
+	if host != "gemini.google.com" &&
+		host != "usercontent.google.com" && !strings.HasSuffix(host, ".usercontent.google.com") &&
 		!isFifeGoogleHost(host) &&
 		host != "googleusercontent.com" && !strings.HasSuffix(host, ".googleusercontent.com") &&
 		host != "googlevideo.com" && !strings.HasSuffix(host, ".googlevideo.com") {
@@ -127,7 +128,14 @@ func (ac *AccountClient) DownloadMedia(ctx context.Context, rawURL, fallbackURL 
 			}
 			next, allowed := mediaURL(location, u)
 			if !allowed {
-				lastErr = fmt.Errorf("media redirect is not an allowed HTTPS URL")
+				badHost := ""
+				if parsedLoc, pErr := url.Parse(location); pErr == nil {
+					if u != nil {
+						parsedLoc = u.ResolveReference(parsedLoc)
+					}
+					badHost = parsedLoc.Scheme + "://" + parsedLoc.Host
+				}
+				lastErr = fmt.Errorf("media redirect is not an allowed HTTPS URL (from %s to %s)", u.Host, badHost)
 				break
 			}
 			if next.String() == u.String() || hop == 9 {

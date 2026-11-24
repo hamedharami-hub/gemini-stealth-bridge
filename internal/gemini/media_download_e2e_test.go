@@ -379,11 +379,17 @@ func TestT1_1_3_GoogleUserContentRedirectsToLh3GoogleWithCookies(t *testing.T) {
 		t.Fatalf("hop 3 (signed lh3.googleusercontent.com) must strip cookies, got %q", reqs[2].Cookie)
 	}
 
+	// Also verify FIFE redirect to *.usercontent.google.com (e.g. work.fife.usercontent.google.com).
+	if _, ok := mediaURL("https://work.fife.usercontent.google.com/rd-gg-dl/abc", nil); !ok {
+		t.Fatal("expected work.fife.usercontent.google.com to be allowed by mediaURL")
+	}
+
 	// Non-FIFE *.google.com hosts and spoofed suffixes must remain blocked.
 	for _, bad := range []string{
 		"https://mail.google.com/mail/u/0/",
 		"https://accounts.google.com/ServiceLogin",
 		"https://lh3.google.com.evil.com/img.jpg",
+		"https://work.fife.usercontent.google.com.evil.com/img.jpg",
 		"https://lh999.google.com/rd-gg/abc",
 	} {
 		if _, ok := mediaURL(bad, nil); ok {
