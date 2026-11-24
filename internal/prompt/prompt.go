@@ -316,13 +316,191 @@ func firstNonEmptyString(m map[string]any, keys ...string) string {
 	return ""
 }
 
-func decodeBase64Attachment(rawData, fallbackMIME, fallbackFilename string, index int) *AttachmentPart {
-	b64Clean := whitespaceCollapse.ReplaceAllString(strings.TrimSpace(rawData), "")
-	if b64Clean == "" {
-		return nil
+func isBase64Byte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+		c == '+' || c == '/' || c == '-' || c == '_'
+}
+
+func isASCIIWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'
+}
+
+// decodeBase64Bytes decodes standard, multiline, URL-safe, or unpadded base64
+// in O(N) without running regular expressions over multi-megabyte payloads.
+func decodeBase64Bytes(raw string) ([]byte, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false
 	}
-	data, err := base64.StdEncoding.DecodeString(b64Clean)
-	if err != nil || len(data) == 0 {
+	needsClean := false
+	seenPad := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isASCIIWhitespace(c) {
+			needsClean = true
+			continue
+		}
+		if c == '=' {
+			seenPad = true
+			continue
+		}
+		if seenPad || !isBase64Byte(c) {
+			return nil, false
+		}
+		if c == '-' || c == '_' {
+			needsClean = true
+		}
+	}
+	if !needsClean {
+		trimmed := strings.TrimRight(s, "=")
+		if trimmed == "" {
+			return nil, false
+		}
+		out, err := base64.RawStdEncoding.DecodeString(trimmed)
+		return out, err == nil && len(out) > 0
+	}
+	clean := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isASCIIWhitespace(c) || c == '=' {
+			continue
+		}
+		switch c {
+		case '-':
+			c = '+'
+		case '_':
+			c = '/'
+		}
+		clean = append(clean, c)
+	}
+	if len(clean) == 0 {
+		return nil, false
+	}
+	out := make([]byte, base64.RawStdEncoding.DecodedLen(len(clean)))
+	n, err := base64.RawStdEncoding.Decode(out, clean)
+	if err != nil || n == 0 {
+		return nil, false
+	}
+	return out[:n], true
+}
+
+// peekBase64Magic validates the full base64 string without allocating a full
+// buffer and decodes up to 64 base64 characters (48 magic bytes) for MIME sniffing.
+func peekBase64Magic(raw string) ([]byte, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false
+	}
+	var head [64]byte
+	headLen := 0
+	totalData := 0
+	seenPad := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isASCIIWhitespace(c) {
+			continue
+		}
+		if c == '=' {
+			seenPad = true
+			continue
+		}
+		if seenPad || !isBase64Byte(c) {
+			return nil, false
+		}
+		switch c {
+		case '-':
+			c = '+'
+		case '_':
+			c = '/'
+		}
+		totalData++
+		if headLen < len(head) {
+			head[headLen] = c
+			headLen++
+		}
+	}
+	if totalData == 0 || totalData%4 == 1 {
+		return nil, false
+	}
+	decLen := (headLen / 4) * 3
+	if rem := headLen % 4; rem >= 2 && headLen == totalData {
+		rawSlice := head[:headLen]
+		var out [48]byte
+		n, err := base64.RawStdEncoding.Decode(out[:], rawSlice)
+		if err != nil || n == 0 {
+			return nil, false
+		}
+		return out[:n], true
+	}
+	aligned := (headLen / 4) * 4
+	if aligned == 0 {
+		return nil, false
+	}
+	var out [48]byte
+	n, err := base64.RawStdEncoding.Decode(out[:decLen], head[:aligned])
+	if err != nil || n == 0 {
+		return nil, false
+	}
+	return out[:n], true
+}
+
+func isValidMIMEToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '+' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func parseDataURLHeaderAndPayload(rawURL string) (mimeType string, b64Payload string, ok bool) {
+	s := strings.TrimSpace(rawURL)
+	if len(s) < len("data:a/b;base64,x") || !strings.EqualFold(s[:5], "data:") {
+		return "", "", false
+	}
+	rest := s[5:]
+	searchCap := min(len(rest), 512)
+	commaIdx := strings.IndexByte(rest[:searchCap], ',')
+	if commaIdx < 0 {
+		return "", "", false
+	}
+	hdr := rest[:commaIdx]
+	payload := rest[commaIdx+1:]
+	if len(hdr) < len("a/b;base64") || !strings.EqualFold(hdr[len(hdr)-7:], ";base64") {
+		return "", "", false
+	}
+	metaPart := hdr[:len(hdr)-7]
+	mimeRaw := metaPart
+	if semi := strings.IndexByte(metaPart, ';'); semi >= 0 {
+		mimeRaw = metaPart[:semi]
+	}
+	typ, sub, hasSlash := strings.Cut(mimeRaw, "/")
+	if !hasSlash || !isValidMIMEToken(typ) || !isValidMIMEToken(sub) {
+		return "", "", false
+	}
+	return strings.ToLower(mimeRaw), payload, true
+}
+
+func decodeBase64AttachmentWithMode(rawData, fallbackMIME, fallbackFilename string, index int, metaOnly bool) *AttachmentPart {
+	if metaOnly {
+		magic, ok := peekBase64Magic(rawData)
+		if !ok {
+			return nil
+		}
+		contentType, ext, prefix := DetectAttachmentMIME(magic, fallbackMIME, fallbackFilename)
+		return &AttachmentPart{
+			ContentType: contentType,
+			Filename:    resolveAttachmentFilename(fallbackFilename, prefix, ext, index),
+		}
+	}
+	data, ok := decodeBase64Bytes(rawData)
+	if !ok {
 		return nil
 	}
 	contentType, ext, prefix := DetectAttachmentMIME(data, fallbackMIME, fallbackFilename)
@@ -331,6 +509,10 @@ func decodeBase64Attachment(rawData, fallbackMIME, fallbackFilename string, inde
 		ContentType: contentType,
 		Filename:    resolveAttachmentFilename(fallbackFilename, prefix, ext, index),
 	}
+}
+
+func decodeBase64Attachment(rawData, fallbackMIME, fallbackFilename string, index int) *AttachmentPart {
+	return decodeBase64AttachmentWithMode(rawData, fallbackMIME, fallbackFilename, index, false)
 }
 
 // FlattenOptions configures FlattenMessages.
@@ -357,24 +539,22 @@ func ParseDataURLImage(rawURL string, index int) *AttachmentPart {
 // ParseDataURLAttachment decodes a base64 data: URL into an AttachmentPart,
 // supporting images, PDFs, audio, video, and general documents.
 func ParseDataURLAttachment(rawURL, fallbackFilename string, index int) *AttachmentPart {
-	m := dataURLAttachmentRe.FindStringSubmatch(strings.TrimSpace(rawURL))
-	if len(m) < 3 {
+	return parseDataURLAttachmentWithMode(rawURL, fallbackFilename, index, false)
+}
+
+func parseDataURLAttachmentWithMode(rawURL, fallbackFilename string, index int, metaOnly bool) *AttachmentPart {
+	mime, payload, ok := parseDataURLHeaderAndPayload(rawURL)
+	if !ok {
 		return nil
 	}
-	b64Clean := whitespaceCollapse.ReplaceAllString(m[2], "")
-	data, err := base64.StdEncoding.DecodeString(b64Clean)
-	if err != nil || len(data) == 0 {
-		return nil
-	}
-	contentType, ext, prefix := DetectAttachmentMIME(data, strings.ToLower(m[1]), fallbackFilename)
-	return &AttachmentPart{
-		Data:        data,
-		ContentType: contentType,
-		Filename:    resolveAttachmentFilename(fallbackFilename, prefix, ext, index),
-	}
+	return decodeBase64AttachmentWithMode(payload, mime, fallbackFilename, index, metaOnly)
 }
 
 func extractSingleImagePart(part map[string]any, index int) *AttachmentPart {
+	return extractSingleImagePartWithMode(part, index, false)
+}
+
+func extractSingleImagePartWithMode(part map[string]any, index int, metaOnly bool) *AttachmentPart {
 	if part == nil {
 		return nil
 	}
@@ -383,10 +563,10 @@ func extractSingleImagePart(part map[string]any, index int) *AttachmentPart {
 		if u == "" {
 			return nil
 		}
-		if strings.HasPrefix(strings.ToLower(u), "data:") {
-			return ParseDataURLAttachment(u, fallbackFilename, index)
+		if len(u) >= 5 && strings.EqualFold(u[:5], "data:") {
+			return parseDataURLAttachmentWithMode(u, fallbackFilename, index, metaOnly)
 		}
-		if strings.HasPrefix(strings.ToLower(u), "https://") || strings.HasPrefix(strings.ToLower(u), "http://") {
+		if (len(u) >= 8 && strings.EqualFold(u[:8], "https://")) || (len(u) >= 7 && strings.EqualFold(u[:7], "http://")) {
 			mime, ext, prefix := DetectAttachmentMIME(nil, fallbackMIME, fallbackFilename)
 			if fallbackFilename == "" {
 				if e := filenameExt(u); e != "" {
@@ -446,23 +626,23 @@ func extractSingleImagePart(part map[string]any, index int) *AttachmentPart {
 				mime = firstNonEmptyString(src, "media_type", "mediaType", "mime_type", "mimeType")
 			}
 			if dataStr := firstNonEmptyString(src, "data"); dataStr != "" {
-				if strings.HasPrefix(strings.ToLower(dataStr), "data:") {
+				if len(dataStr) >= 5 && strings.EqualFold(dataStr[:5], "data:") {
 					return fromURL(dataStr, mime, filename)
 				}
-				return decodeBase64Attachment(dataStr, mime, filename, index)
+				return decodeBase64AttachmentWithMode(dataStr, mime, filename, index, metaOnly)
 			}
 		}
 		if rawURL != "" {
 			return fromURL(rawURL, mime, filename)
 		}
 		if dataStr := firstNonEmptyString(part, "data"); dataStr != "" {
-			if strings.HasPrefix(strings.ToLower(dataStr), "data:") {
+			if len(dataStr) >= 5 && strings.EqualFold(dataStr[:5], "data:") {
 				return fromURL(dataStr, mime, filename)
 			}
 			if mime == "" {
 				mime = "image/png"
 			}
-			return decodeBase64Attachment(dataStr, mime, filename, index)
+			return decodeBase64AttachmentWithMode(dataStr, mime, filename, index, metaOnly)
 		}
 
 	case "file", "input_file", "document":
@@ -487,14 +667,15 @@ func extractSingleImagePart(part map[string]any, index int) *AttachmentPart {
 		if rawVal == "" {
 			return nil
 		}
-		lower := strings.ToLower(rawVal)
-		if strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if (len(rawVal) >= 5 && strings.EqualFold(rawVal[:5], "data:")) ||
+			(len(rawVal) >= 7 && strings.EqualFold(rawVal[:7], "http://")) ||
+			(len(rawVal) >= 8 && strings.EqualFold(rawVal[:8], "https://")) {
 			return fromURL(rawVal, mime, filename)
 		}
 		if mime == "" && filename == "" {
 			mime = "application/pdf"
 		}
-		return decodeBase64Attachment(rawVal, mime, filename, index)
+		return decodeBase64AttachmentWithMode(rawVal, mime, filename, index, metaOnly)
 
 	case "input_audio", "audio":
 		holder := part
@@ -524,11 +705,12 @@ func extractSingleImagePart(part map[string]any, index int) *AttachmentPart {
 		if rawVal == "" {
 			return nil
 		}
-		lower := strings.ToLower(rawVal)
-		if strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if (len(rawVal) >= 5 && strings.EqualFold(rawVal[:5], "data:")) ||
+			(len(rawVal) >= 7 && strings.EqualFold(rawVal[:7], "http://")) ||
+			(len(rawVal) >= 8 && strings.EqualFold(rawVal[:8], "https://")) {
 			return fromURL(rawVal, mime, filename)
 		}
-		return decodeBase64Attachment(rawVal, mime, filename, index)
+		return decodeBase64AttachmentWithMode(rawVal, mime, filename, index, metaOnly)
 
 	case "input_video", "video", "video_url":
 		holder := part
@@ -570,11 +752,12 @@ func extractSingleImagePart(part map[string]any, index int) *AttachmentPart {
 		if rawVal == "" {
 			return nil
 		}
-		lower := strings.ToLower(rawVal)
-		if strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if (len(rawVal) >= 5 && strings.EqualFold(rawVal[:5], "data:")) ||
+			(len(rawVal) >= 7 && strings.EqualFold(rawVal[:7], "http://")) ||
+			(len(rawVal) >= 8 && strings.EqualFold(rawVal[:8], "https://")) {
 			return fromURL(rawVal, mime, filename)
 		}
-		return decodeBase64Attachment(rawVal, mime, filename, index)
+		return decodeBase64AttachmentWithMode(rawVal, mime, filename, index, metaOnly)
 	}
 	return nil
 }
@@ -1391,6 +1574,35 @@ func (h *HistoryHasher) HashPrefix(accountID, modelID string, split int) string 
 	return hex.EncodeToString(hasher.Sum(sum[:0]))
 }
 
+// HashWithAppended returns the SHA-256 hex digest for messages + extra on
+// (accountID, modelID) in O(len(extra)), reusing the pre-normalized history prefix.
+func (h *HistoryHasher) HashWithAppended(accountID, modelID string, extra ...map[string]any) string {
+	if h == nil {
+		return ""
+	}
+	ab, _ := json.Marshal(accountID)
+	mb, _ := json.Marshal(modelID)
+	hasher := sha256.New()
+	hasher.Write([]byte{'['})
+	hasher.Write(ab)
+	hasher.Write([]byte{','})
+	hasher.Write(mb)
+	hasher.Write([]byte{',', '['})
+	hasher.Write(h.joinedMsgs)
+	wroteAny := len(h.joinedMsgs) > 0
+	for _, m := range extra {
+		if wroteAny {
+			hasher.Write([]byte{','})
+		}
+		entryBytes, _ := json.Marshal(normalizeMessageForHash(m))
+		hasher.Write(entryBytes)
+		wroteAny = true
+	}
+	hasher.Write(h.footer)
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(hasher.Sum(sum[:0]))
+}
+
 // HashHistoryWithTools computes a deterministic SHA-256 hash over (accountID, modelID, messages, tools, toolChoice)
 // so changes to images, tool_call_id, assistant text, or tool definitions never collide in SessionCache.
 func HashHistoryWithTools(accountID, modelID string, messages []map[string]any, tools any, toolChoice any) string {
@@ -1504,7 +1716,7 @@ func contentToText(content any, imageCounter *int) string {
 			} else if m, ok := item.(map[string]any); ok && m != nil {
 				if t, ok := m["text"].(string); ok && t != "" {
 					parts = append(parts, t)
-				} else if att := extractSingleImagePart(m, *imageCounter); att != nil {
+				} else if att := extractSingleImagePartWithMode(m, *imageCounter, true); att != nil {
 					*imageCounter++
 					if strings.HasPrefix(att.ContentType, "image/") {
 						parts = append(parts, fmt.Sprintf("[Attached image #%d]", *imageCounter))

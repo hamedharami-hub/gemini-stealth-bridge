@@ -112,6 +112,20 @@ var (
 		"maaf, saya tidak bisa membantu terkait hal itu.",
 		"maaf, ada yang salah. silakan coba lagi.",
 		"maaf, terjadi kesalahan. silakan coba lagi.",
+		"متاسفم، مشکلی پیش آمد. لطفا دوباره امتحان کنید.",
+		"متاسفم، مشکلی پیش آمد. لطفا دوباره تلاش کنید.",
+		"مشکلی پیش آمد. لطفا دوباره تلاش کنید.",
+		"مشکلی پیش آمد. لطفا دوباره امتحان کنید.",
+		"متاسفم، خطایی رخ داد. لطفا دوباره تلاش کنید.",
+		"خطایی رخ داد. لطفا دوباره امتحان کنید.",
+		"من فقط یک مدل زبانی هستم و نمی توانم در این مورد کمک کنم.",
+		"من فقط یک مدل زبانی هستم، بنابراین نمی توانم در این مورد کمک کنم.",
+		"من یک مدل زبانی هستم و برای انجام این کار طراحی نشده ام.",
+		"در این باره نمی توانم کمکی کنم زیرا من فقط مدل زبان هستم.",
+		"در این باره نمی توانم کمک کنم زیرا من فقط مدل زبان هستم.",
+		"در این مورد نمی توانم کمکی کنم زیرا من فقط مدل زبان هستم.",
+		"من فقط مدل زبان هستم و نمی توانم در این باره کمکی کنم.",
+		"متاسفم، در این باره نمی توانم کمکی کنم.",
 	}
 	geminiErrorReplyAnywhere = []string{
 		"i encountered an error doing what you asked",
@@ -131,6 +145,20 @@ var (
 		"i'm not programmed to do that",
 		"only a language model and don't have the necessary information or abilities",
 		"only a language model and don't have the ability to understand and respond",
+		"هنگام انجام خواسته شما با خطایی مواجه شدم",
+		"من فقط یک مدل زبانی هستم و توانایی یا اطلاعات لازم را ندارم",
+		"زیرا من فقط مدل زبان هستم",
+		"چون من فقط مدل زبان هستم",
+		"زیرا من فقط یک مدل زبانی هستم",
+		"فراتر از برنامه ریزی من است",
+		"من فقط مولد نوشتار هستم",
+		"من فقط یک مولد نوشتار هستم",
+		"من فقط مولد متن هستم",
+		"من فقط یک مولد متن هستم",
+		"من هوش مصنوعی نوشتارپایه هستم",
+		"هوش مصنوعی نوشتارپایه هستم",
+		"فراتر از قابلیت من است",
+		"فراتر از چیزی است که برایش طراحی شده ام",
 	}
 	geminiCannedRefusalRe = regexp.MustCompile(
 		`(?i)^(?:maaf,\s*)?(?:` +
@@ -200,6 +228,28 @@ const (
 	geminiErrorReplyAnywhereMaxChars = 400
 )
 
+var persianNormReplacer = strings.NewReplacer(
+	"\u200c", " ",
+	"\u200f", "",
+	"\u200e", "",
+	"\u064b", "",
+	"«", " ",
+	"»", " ",
+	"ي", "ی",
+	"ك", "ک",
+	"أ", "ا",
+	"إ", "ا",
+	"ۀ", "ه",
+)
+
+func normalizeErrorReplyText(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if strings.IndexByte(s, 0xd8) < 0 && strings.IndexByte(s, 0xd9) < 0 && strings.IndexByte(s, 0xda) < 0 && strings.IndexByte(s, 0xdb) < 0 {
+		return s
+	}
+	return strings.Join(strings.Fields(persianNormReplacer.Replace(s)), " ")
+}
+
 // GeminiErrorReply returns the matched canned error sentence if text is one of
 // Gemini Web's silent HTTP-200 failure replies, or "" if text is a genuine answer.
 func GeminiErrorReply(text string) string {
@@ -207,15 +257,19 @@ func GeminiErrorReply(text string) string {
 	if t == "" {
 		return ""
 	}
-	lower := strings.ToLower(t)
-	if len(t) <= geminiErrorReplyAnywhereMaxChars {
+	lower := normalizeErrorReplyText(t)
+	charLen := len(t)
+	if charLen > geminiErrorReplyMaxChars && charLen <= geminiErrorReplyAnywhereMaxChars*3 {
+		charLen = utf8.RuneCountInString(t)
+	}
+	if charLen <= geminiErrorReplyAnywhereMaxChars {
 		for _, s := range geminiErrorReplyAnywhere {
 			if strings.Contains(lower, s) {
 				return s
 			}
 		}
 	}
-	if len(t) > geminiErrorReplyMaxChars {
+	if charLen > geminiErrorReplyMaxChars {
 		return ""
 	}
 	for _, s := range geminiErrorReplies {

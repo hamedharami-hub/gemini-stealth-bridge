@@ -407,6 +407,7 @@ func TestGraceFailoverUpdatesActiveAccountIDWithoutRace(t *testing.T) {
 			cfg.AccountStrategy = "fill-first"
 			cfg.AccountPriority = []string{"acctA", "acctB"}
 			srv := New(cfg)
+	t.Cleanup(srv.FlushSessionCacheNow)
 
 			acctA := &AccountState{
 				ID:       "acctA",
@@ -474,6 +475,7 @@ func TestConfigPatchMoveAndConcurrentReadersNoRace(t *testing.T) {
 	cfg.MaxConcurrentPerAccount = 0
 	cfg.MaxRPMPerAccount = 0
 	srv := New(cfg)
+	t.Cleanup(srv.FlushSessionCacheNow)
 
 	okClient := &mockUpstream{
 		streamFn: func(ctx context.Context, prompt string, opts gemini.StreamOptions, onFrame func(update *gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
@@ -502,7 +504,7 @@ func TestConfigPatchMoveAndConcurrentReadersNoRace(t *testing.T) {
 			patch := map[string]any{
 				"accountStrategy":  strategies[i%len(strategies)],
 				"accountPriority":  []string{"a2", "a1"},
-				"maxRpmPerAccount": 10 + (i % 50),
+				"maxRpmPerAccount": 50 + (i % 50),
 				"liveThoughts":     i%2 == 0,
 				"rejectDowngrade":  i%3 != 0,
 				"quotaPreflight":   preflights[i%len(preflights)],

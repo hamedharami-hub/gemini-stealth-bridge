@@ -7,7 +7,7 @@ import "testing"
 // tokens entirely, so an exhausted bucket would be reported against the wrong
 // model (or not at all).
 func TestModelFamilyTokensCoversFrontierTier(t *testing.T) {
-	for _, name := range []string{"gemini-argon", "gemini-4-argon", "gemini-carbon", "gemini-4-carbon"} {
+	for _, name := range []string{"gemini-argon", "gemini-4-argon", "gemini-neon", "gemini-4-neon", "gemini-carbon", "gemini-4-carbon"} {
 		family := modelFamilyTokens(name)
 		if len(family) == 0 {
 			t.Fatalf("%s: family tokens must not be empty", name)

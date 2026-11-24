@@ -163,10 +163,20 @@ type Server struct {
 	rotateMu     sync.Mutex
 	rotateCursor string
 
-	adminAuthMu    sync.Mutex
-	adminAuthFails map[string][]time.Time
-	adminImportMu  sync.Mutex
+	adminAuthMu          sync.Mutex
+	adminAuthFails       map[string][]time.Time
+	adminImportMu        sync.Mutex
 	browserLoginInFlight atomic.Bool
+
+	slotMu      sync.Mutex
+	slotCh      chan struct{}
+	slotWaiters int
+
+	egressPaceMu       sync.Mutex
+	egressNextDispatch map[string]time.Time
+
+	uploadFlightMu sync.Mutex
+	uploadInFlight map[string]*inflightUpload
 
 	mediaMu    sync.RWMutex
 	mediaItems map[string]*mediaEntry
@@ -215,6 +225,8 @@ func New(cfg config.Config) *Server {
 		sessionCache:   make(map[string][]any),
 		sessionCacheAt: make(map[string]time.Time),
 		uploadCache:    make(map[string]cachedUpload),
+		slotCh:         make(chan struct{}),
+		uploadInFlight: make(map[string]*inflightUpload),
 		startedAt:      time.Now().UTC(),
 		clock:          time.Now,
 	}
@@ -472,22 +484,247 @@ func splitRequestAuthority(authority string) (host, port string, ok bool) {
 
 var requestHostname = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
-func (s *Server) beginAuxStream(a *AccountState) (func(), error) {
+func (s *Server) notifyAccountSlotReleased() {
+	s.slotMu.Lock()
+	if s.slotCh != nil {
+		close(s.slotCh)
+		s.slotCh = make(chan struct{})
+	}
+	s.slotMu.Unlock()
+}
+
+func (s *Server) waitForAccountSlot(ctx context.Context, deadline time.Time, maxWaiters int) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, transport.NewUpstreamError("request cancelled", 499, "client_cancelled", nil, err)
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false, nil
+	}
+
+	s.slotMu.Lock()
+	if s.slotCh == nil {
+		s.slotCh = make(chan struct{})
+	}
+	if maxWaiters > 0 && s.slotWaiters >= maxWaiters {
+		s.slotMu.Unlock()
+		return false, nil
+	}
+	ch := s.slotCh
+	s.slotWaiters++
+	s.slotMu.Unlock()
+
+	defer func() {
+		s.slotMu.Lock()
+		s.slotWaiters--
+		s.slotMu.Unlock()
+	}()
+
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+
+	select {
+	case <-ch:
+		return true, nil
+	case <-timer.C:
+		return false, nil
+	case <-ctx.Done():
+		return false, transport.NewUpstreamError("request cancelled", 499, "client_cancelled", nil, ctx.Err())
+	}
+}
+
+func isConcurrencyLimitError(err error) bool {
+	var ue *transport.UpstreamError
+	return errors.As(err, &ue) && ue != nil && ue.Headers["x-gsb-limit"] == "concurrency"
+}
+
+func (s *Server) tryBeginAuxStream(a *AccountState) (func(), error) {
 	maxStreams := s.cfgSnapshot().MaxConcurrentPerAccount
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if err := accountBlockedErrorLocked(a); err != nil {
+		a.mu.Unlock()
 		return nil, err
 	}
 	if maxStreams > 0 && a.activeStreams >= maxStreams {
-		return nil, transport.NewUpstreamError("account concurrent stream limit reached", 429, "rate_limit_error", map[string]string{"retry-after": "2"}, nil)
+		a.mu.Unlock()
+		return nil, transport.NewUpstreamError(
+			"account concurrent stream limit reached",
+			429,
+			"rate_limit_error",
+			map[string]string{"retry-after": "2", "x-gsb-limit": "concurrency"},
+			nil,
+		)
 	}
 	a.activeStreams++
+	a.mu.Unlock()
+	var once sync.Once
 	return func() {
-		a.mu.Lock()
-		a.activeStreams--
-		a.mu.Unlock()
+		once.Do(func() {
+			a.mu.Lock()
+			a.activeStreams--
+			a.mu.Unlock()
+			s.notifyAccountSlotReleased()
+		})
 	}, nil
+}
+
+func (s *Server) beginAuxStream(a *AccountState) (func(), error) {
+	return s.beginAuxStreamWithWait(context.Background(), a, false)
+}
+
+func (s *Server) beginAuxStreamWithWait(ctx context.Context, a *AccountState, allowWait bool) (func(), error) {
+	rel, err := s.tryBeginAuxStream(a)
+	if err == nil || !allowWait || !isConcurrencyLimitError(err) {
+		return rel, err
+	}
+	cfg := s.cfgSnapshot()
+	if cfg.ConcurrencyWaitTimeout <= 0 {
+		return nil, err
+	}
+	deadline := time.Now().Add(cfg.ConcurrencyWaitTimeout)
+	maxWaiters := max(cfg.MaxQueueDepth, 4) * max(len(s.Accounts()), 1)
+	for {
+		waited, wErr := s.waitForAccountSlot(ctx, deadline, maxWaiters)
+		if wErr != nil {
+			return nil, wErr
+		}
+		if !waited {
+			return s.tryBeginAuxStream(a)
+		}
+		rel, err = s.tryBeginAuxStream(a)
+		if err == nil || !isConcurrencyLimitError(err) {
+			return rel, err
+		}
+	}
+}
+
+// acquirePoolAccountStreamWithWait acquires a stream slot on current if free,
+// otherwise steals any immediately free eligible account in accts, or waits on
+// the pool-wide slot wakeup channel until whichever account finishes first
+// becomes available (true work-stealing across the account pool).
+func (s *Server) acquirePoolAccountStreamWithWait(
+	ctx context.Context,
+	accts []*AccountState,
+	current *AccountState,
+	currentModel *gemini.ModelInfo,
+	originGroup string,
+	requested string,
+	hasher *prompt.HistoryHasher,
+) (*AccountState, *gemini.ModelInfo, func(), error) {
+	if rel, err := s.tryBeginAuxStream(current); err == nil || !isConcurrencyLimitError(err) {
+		return current, currentModel, rel, err
+	}
+
+	tryAnyReady := func() (*AccountState, *gemini.ModelInfo, func(), bool) {
+		rejected := map[string]bool{current.ID: true}
+		for {
+			cand, m := s.rankedReadyAccount(accts, requested, hasher, func(a *AccountState) bool {
+				if a == nil || rejected[a.ID] {
+					return true
+				}
+				a.mu.RLock()
+				sameGroup := a.AccountGroup == originGroup
+				a.mu.RUnlock()
+				return !sameGroup
+			})
+			if cand == nil || m == nil {
+				return nil, nil, nil, false
+			}
+			rejected[cand.ID] = true
+			if s.checkAccountRateLimit(cand) != nil {
+				continue
+			}
+			rel, err := s.tryBeginAuxStream(cand)
+			if err == nil {
+				s.refundAccountRateLimit(current)
+				if s.rotate() {
+					s.setRotateCursor(cand.ID)
+				}
+				return cand, m, rel, true
+			}
+			s.refundAccountRateLimit(cand)
+		}
+	}
+
+	if nextAcct, nextModel, rel, ok := tryAnyReady(); ok {
+		return nextAcct, nextModel, rel, nil
+	}
+
+	cfg := s.cfgSnapshot()
+	if cfg.ConcurrencyWaitTimeout <= 0 {
+		rel, err := s.tryBeginAuxStream(current)
+		return current, currentModel, rel, err
+	}
+	deadline := time.Now().Add(cfg.ConcurrencyWaitTimeout)
+	maxWaiters := max(cfg.MaxQueueDepth, 4) * max(len(accts), 1)
+
+	for {
+		waited, wErr := s.waitForAccountSlot(ctx, deadline, maxWaiters)
+		if wErr != nil {
+			return current, currentModel, nil, wErr
+		}
+		if rel, err := s.tryBeginAuxStream(current); err == nil {
+			return current, currentModel, rel, nil
+		} else if !isConcurrencyLimitError(err) {
+			return current, currentModel, nil, err
+		}
+		if nextAcct, nextModel, rel, ok := tryAnyReady(); ok {
+			return nextAcct, nextModel, rel, nil
+		}
+		if !waited {
+			rel, err := s.tryBeginAuxStream(current)
+			return current, currentModel, rel, err
+		}
+	}
+}
+
+// paceUpstreamDispatch staggers simultaneous StreamGenerate dispatches that
+// share the same egress IP/proxy by DispatchPaceInterval without serializing
+// the streaming responses themselves. Separate proxies pace independently.
+func (s *Server) paceUpstreamDispatch(ctx context.Context, a *AccountState) error {
+	pace := s.cfgSnapshot().DispatchPaceInterval
+	if pace <= 0 {
+		return nil
+	}
+	egressKey := ""
+	if a != nil {
+		a.mu.RLock()
+		egressKey = strings.TrimSpace(a.ProxyURL)
+		a.mu.RUnlock()
+	}
+	if egressKey == "" {
+		egressKey = strings.TrimSpace(s.cfgSnapshot().ProxyURL)
+	}
+	now := time.Now()
+	s.egressPaceMu.Lock()
+	if s.egressNextDispatch == nil {
+		s.egressNextDispatch = make(map[string]time.Time)
+	}
+	slotAt := s.egressNextDispatch[egressKey]
+	if slotAt.Before(now) {
+		slotAt = now
+	}
+	s.egressNextDispatch[egressKey] = slotAt.Add(pace)
+	s.egressPaceMu.Unlock()
+
+	wait := time.Until(slotAt)
+	if wait <= 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return transport.NewUpstreamError("request cancelled", 499, "client_cancelled", nil, ctx.Err())
+	}
 }
 
 func (s *Server) recordAuxStreamError(ctx context.Context, a *AccountState, client UpstreamClient, err error) {
@@ -833,7 +1070,7 @@ func accountPlanLocked(a *AccountState) string {
 	}
 	for _, m := range a.Models {
 		name := strings.ToLower(m.ModelName)
-		if m.ModelID == "95a4c0abcba24364" || strings.Contains(name, "carbon") || strings.Contains(name, "flash-lite") {
+		if m.ModelID == "95a4c0abcba24364" || strings.Contains(name, "carbon") || strings.Contains(name, "neon") || strings.Contains(name, "argon") || strings.Contains(name, "flash-lite") {
 			return "pro"
 		}
 	}

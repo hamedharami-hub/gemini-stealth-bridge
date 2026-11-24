@@ -555,11 +555,14 @@ func (s *Server) runMediaGenerationOnAccount(
 		PersonalContext: "off",
 		NoFrameTimeout:  cfg.NoFrameTimeout,
 	}
-	finish, err := s.beginAuxStream(account)
+	finish, err := s.beginAuxStreamWithWait(ctx, account, true)
 	if err != nil {
 		return nil, "", err
 	}
 	defer finish()
+	if pErr := s.paceUpstreamDispatch(ctx, account); pErr != nil {
+		return nil, "", pErr
+	}
 	client := s.clientFor(account)
 	var (
 		lastFrame gemini.Frame
@@ -711,7 +714,7 @@ func (s *Server) executeServerSideMediaCalls(
 			tried := map[string]bool{account.ID: true}
 			fallbackModelName := model.ModelName
 			for range len(accts) {
-				nextAcct, nextModel := s.pickFallbackAccount(accts, tried, originGroup, fallbackModelName, nil)
+				nextAcct, nextModel := s.pickFallbackAccountOrQueue(accts, tried, originGroup, fallbackModelName, nil)
 				if nextAcct == nil || nextModel == nil {
 					break
 				}
@@ -924,6 +927,10 @@ func (s *Server) handleMediaGenerationEndpoint(ctx context.Context, w http.Respo
 		sendChatError(w, false, prepErr)
 		return
 	}
+	if prep.initialRelease != nil {
+		prep.initialRelease()
+		prep.initialRelease = nil
+	}
 
 	items, replyText, err := s.runMediaGenerationOnAccount(ctx, prep.account, prep.model, mediaType, promptStr, mParams)
 	if (err != nil || len(items) == 0) && scope.AccountID == "" {
@@ -931,7 +938,7 @@ func (s *Server) handleMediaGenerationEndpoint(ctx context.Context, w http.Respo
 		tried := map[string]bool{prep.account.ID: true}
 		fallbackModelName := prep.model.ModelName
 		for range len(prep.accts) {
-			nextAcct, nextModel := s.pickFallbackAccount(prep.accts, tried, originGroup, fallbackModelName, nil)
+			nextAcct, nextModel := s.pickFallbackAccountOrQueue(prep.accts, tried, originGroup, fallbackModelName, nil)
 			if nextAcct == nil || nextModel == nil {
 				break
 			}

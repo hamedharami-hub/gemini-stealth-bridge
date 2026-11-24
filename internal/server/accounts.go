@@ -539,18 +539,39 @@ func (s *Server) markAccountQuarantined(a *AccountState, reason string) {
 }
 
 func (s *Server) checkAccountRateLimit(a *AccountState) error {
+	rel, err := s.checkAndReserveAccountStreamOpts(a, false, false)
+	if rel != nil {
+		rel()
+	}
+	return err
+}
+
+func (s *Server) checkAccountRPMOnly(a *AccountState) error {
+	rel, err := s.checkAndReserveAccountStreamOpts(a, false, true)
+	if rel != nil {
+		rel()
+	}
+	return err
+}
+
+func (s *Server) checkAndReserveAccountStream(a *AccountState, reserveStream bool) (func(), error) {
+	return s.checkAndReserveAccountStreamOpts(a, reserveStream, false)
+}
+
+func (s *Server) checkAndReserveAccountStreamOpts(a *AccountState, reserveStream bool, ignoreConcurrency bool) (func(), error) {
 	if a == nil {
-		return nil
+		return nil, nil
 	}
 	cfg := s.cfgSnapshot()
 	now := s.now()
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if err := accountBlockedErrorLocked(a); err != nil {
-		return err
+		a.mu.Unlock()
+		return nil, err
 	}
-	if cfg.MaxConcurrentPerAccount > 0 && a.activeStreams >= cfg.MaxConcurrentPerAccount {
-		return transport.NewUpstreamError("account concurrent stream limit reached", 429, "rate_limit_error", map[string]string{"retry-after": "2"}, nil)
+	if !ignoreConcurrency && cfg.MaxConcurrentPerAccount > 0 && a.activeStreams >= cfg.MaxConcurrentPerAccount {
+		a.mu.Unlock()
+		return nil, transport.NewUpstreamError("account concurrent stream limit reached", 429, "rate_limit_error", map[string]string{"retry-after": "2", "x-gsb-limit": "concurrency"}, nil)
 	}
 	cutoff := now.Add(-60 * time.Second)
 	kept := a.reqTimestamps[:0]
@@ -565,7 +586,8 @@ func (s *Server) checkAccountRateLimit(a *AccountState) error {
 		if waitSec < 1 {
 			waitSec = 1
 		}
-		return transport.NewUpstreamError(
+		a.mu.Unlock()
+		return nil, transport.NewUpstreamError(
 			fmt.Sprintf("account %s RPM limit (%d/min) reached", a.ID, cfg.MaxRPMPerAccount),
 			429,
 			"rate_limit_error",
@@ -578,7 +600,39 @@ func (s *Server) checkAccountRateLimit(a *AccountState) error {
 		a.peakRPM = len(a.reqTimestamps)
 	}
 	a.totalRequests++
-	return nil
+	a.LastUsed = now
+	if !reserveStream {
+		a.mu.Unlock()
+		return nil, nil
+	}
+	a.activeStreams++
+	a.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			a.activeStreams--
+			a.mu.Unlock()
+			s.notifyAccountSlotReleased()
+		})
+	}, nil
+}
+
+// refundAccountRateLimit undoes one tentative RPM reservation when a request
+// switches away before dispatching upstream because a simultaneous peer took
+// the account's last concurrent stream slot.
+func (s *Server) refundAccountRateLimit(a *AccountState) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if n := len(a.reqTimestamps); n > 0 {
+		a.reqTimestamps = a.reqTimestamps[:n-1]
+	}
+	if a.totalRequests > 0 {
+		a.totalRequests--
+	}
+	a.mu.Unlock()
 }
 
 func accountBlockedError(a *AccountState) error {
@@ -840,11 +894,11 @@ func modelFamilyTokens(modelName string) []string {
 	name := strings.ToLower(modelName)
 	var family []string
 	// The frontier tier is billed against the "Gemini Pro" quota bucket. Upstream
-	// renamed it (Argon, now Carbon) while keeping that bucket name, so both names
-	// must map to the same family or an exhausted bucket is reported against the
-	// wrong model.
-	if strings.Contains(name, "argon") || strings.Contains(name, "carbon") {
-		family = append(family, "argon", "carbon", "pro")
+	// renamed it (Argon -> Neon / Carbon) while keeping that bucket name, so all
+	// names must map to the same family or an exhausted bucket is reported against
+	// the wrong model.
+	if strings.Contains(name, "argon") || strings.Contains(name, "neon") || strings.Contains(name, "carbon") {
+		family = append(family, "argon", "neon", "carbon", "pro")
 	}
 	// The everyday tier was renamed from Flash to Hydrogen on 2026-11-13. It
 	// still spends the "Gemini Flash" bucket, so the new name keeps that token.
@@ -1066,6 +1120,26 @@ func (s *Server) isAccountBusy(acctID string) bool {
 	return false
 }
 
+// accountActiveLoad returns the current number of active streams on a, combining
+// server-level activeStreams and transport-session Active() counts so multi-stream
+// accounts spread concurrent load evenly (0 < 1 < 2 < ...).
+func (s *Server) accountActiveLoad(a *AccountState) int {
+	if a == nil {
+		return 0
+	}
+	a.mu.RLock()
+	load := a.activeStreams
+	a.mu.RUnlock()
+	if s.Pool != nil && a.ID != "" {
+		if sess := s.Pool.Existing(a.ID); sess != nil {
+			if sessActive := sess.Active(); sessActive > load {
+				load = sessActive
+			}
+		}
+	}
+	return load
+}
+
 func (s *Server) hasSessionCacheHit(a *AccountState, modelName string, hasher *prompt.HistoryHasher) bool {
 	if !s.cfgSnapshot().SessionCache || a == nil || modelName == "" || hasher == nil || hasher.Len() < 3 {
 		return false
@@ -1100,22 +1174,46 @@ func (s *Server) consumeSessionCacheForGeneration(accountID, modelName string, h
 	return "", nil, 0
 }
 
-// pickFallbackAccount selects an eligible replacement and records one request
-// on it. A candidate that loses the admission race is skipped, not retried.
+// pickFallbackAccount selects an immediately ready replacement and records one
+// request on it. A candidate that loses the admission race is skipped.
 func (s *Server) pickFallbackAccount(accts []*AccountState, tried map[string]bool, originGroup string, requested string, hasher *prompt.HistoryHasher) (*AccountState, *gemini.ModelInfo) {
+	return s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, false)
+}
+
+// pickFallbackAccountOrQueue prefers an immediately ready replacement first,
+// and if all remaining healthy candidates are only at their concurrent stream
+// cap (with ConcurrencyWaitTimeout > 0), selects a healthy non-RPM-limited
+// candidate so the caller queues onto it instead of dropping the request.
+func (s *Server) pickFallbackAccountOrQueue(accts []*AccountState, tried map[string]bool, originGroup string, requested string, hasher *prompt.HistoryHasher) (*AccountState, *gemini.ModelInfo) {
+	if a, m := s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, false); a != nil && m != nil {
+		return a, m
+	}
+	if s.cfgSnapshot().ConcurrencyWaitTimeout <= 0 {
+		return nil, nil
+	}
+	return s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, true)
+}
+
+func (s *Server) pickFallbackAccountInternal(accts []*AccountState, tried map[string]bool, originGroup string, requested string, hasher *prompt.HistoryHasher, ignoreConcurrency bool) (*AccountState, *gemini.ModelInfo) {
 	if s.rotate() {
-		return s.pickRotateFallback(accts, tried, originGroup, requested)
+		return s.pickRotateFallbackInternal(accts, tried, originGroup, requested, ignoreConcurrency)
 	}
 	var rejected map[string]bool
 	skip := func(a *AccountState) bool {
 		return rejected[a.ID] || !canTryFallback(a, tried, originGroup)
 	}
 	for {
-		a, m := s.rankedReadyAccount(accts, requested, hasher, skip)
+		a, m := s.rankedReadyAccountInternal(accts, requested, hasher, skip, ignoreConcurrency)
 		if a == nil {
 			return nil, nil
 		}
-		if s.checkAccountRateLimit(a) == nil {
+		var err error
+		if ignoreConcurrency {
+			err = s.checkAccountRPMOnly(a)
+		} else {
+			err = s.checkAccountRateLimit(a)
+		}
+		if err == nil {
 			return a, m
 		}
 		if rejected == nil {
@@ -1135,9 +1233,14 @@ func canTryFallback(a *AccountState, tried map[string]bool, originGroup string) 
 }
 
 func (s *Server) rankedReadyAccount(accts []*AccountState, requested string, hasher *prompt.HistoryHasher, skip func(*AccountState) bool) (*AccountState, *gemini.ModelInfo) {
+	return s.rankedReadyAccountInternal(accts, requested, hasher, skip, false)
+}
+
+func (s *Server) rankedReadyAccountInternal(accts []*AccountState, requested string, hasher *prompt.HistoryHasher, skip func(*AccountState) bool, ignoreConcurrency bool) (*AccountState, *gemini.ModelInfo) {
 	var best *AccountState
 	var bestModel *gemini.ModelInfo
-	var bestBusy, bestCache bool
+	var bestLoad int
+	var bestCache bool
 	var bestFails int
 	var bestUsed time.Time
 	var ranks map[string]int
@@ -1148,12 +1251,12 @@ func (s *Server) rankedReadyAccount(accts []*AccountState, requested string, has
 		if a == nil || (skip != nil && skip(a)) {
 			continue
 		}
-		m, ok := s.accountReady(a, requested)
+		m, ok := s.accountReadyInternal(a, requested, ignoreConcurrency)
 		if !ok {
 			continue
 		}
-		busy := s.isAccountBusy(a.ID)
-		if best != nil && !bestBusy && busy {
+		load := s.accountActiveLoad(a)
+		if best != nil && load > bestLoad {
 			continue
 		}
 		cached := s.hasSessionCacheHit(a, m.ModelName, hasher)
@@ -1164,7 +1267,7 @@ func (s *Server) rankedReadyAccount(accts []*AccountState, requested string, has
 			fails, used = a.Fails, a.LastUsed
 			a.mu.RUnlock()
 		}
-		if best != nil && busy == bestBusy {
+		if best != nil && load == bestLoad {
 			switch {
 			case cached != bestCache:
 				if !cached {
@@ -1185,7 +1288,7 @@ func (s *Server) rankedReadyAccount(accts []*AccountState, requested string, has
 			}
 		}
 		best, bestModel = a, m
-		bestBusy, bestCache, bestFails, bestUsed = busy, cached, fails, used
+		bestLoad, bestCache, bestFails, bestUsed = load, cached, fails, used
 	}
 	return best, bestModel
 }
@@ -1438,17 +1541,21 @@ func (s *Server) setRotateCursor(id string) {
 // because of the per-account RPM or concurrency limit, without recording a
 // request the way checkAccountRateLimit does.
 func (s *Server) accountRateLimited(a *AccountState) bool {
+	return s.accountRateLimitedInternal(a, false)
+}
+
+func (s *Server) accountRateLimitedInternal(a *AccountState, ignoreConcurrency bool) bool {
 	if a == nil {
 		return false
 	}
 	cfg := s.cfgSnapshot()
-	if cfg.MaxConcurrentPerAccount <= 0 && cfg.MaxRPMPerAccount <= 0 {
+	if (ignoreConcurrency || cfg.MaxConcurrentPerAccount <= 0) && cfg.MaxRPMPerAccount <= 0 {
 		return false
 	}
 	cutoff := s.now().Add(-60 * time.Second)
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if cfg.MaxConcurrentPerAccount > 0 && a.activeStreams >= cfg.MaxConcurrentPerAccount {
+	if !ignoreConcurrency && cfg.MaxConcurrentPerAccount > 0 && a.activeStreams >= cfg.MaxConcurrentPerAccount {
 		return true
 	}
 	if cfg.MaxRPMPerAccount > 0 {
@@ -1468,6 +1575,10 @@ func (s *Server) accountRateLimited(a *AccountState) bool {
 // accountReady is the shared pool eligibility check. Session busy state is a
 // scheduling preference, unlike a configured per-account concurrency limit.
 func (s *Server) accountReady(a *AccountState, requested string) (*gemini.ModelInfo, bool) {
+	return s.accountReadyInternal(a, requested, false)
+}
+
+func (s *Server) accountReadyInternal(a *AccountState, requested string, ignoreConcurrency bool) (*gemini.ModelInfo, bool) {
 	if a == nil {
 		return nil, false
 	}
@@ -1489,7 +1600,7 @@ func (s *Server) accountReady(a *AccountState, requested string) (*gemini.ModelI
 	if s.accountCooling(a) {
 		return nil, false
 	}
-	if s.accountRateLimited(a) {
+	if s.accountRateLimitedInternal(a, ignoreConcurrency) {
 		return nil, false
 	}
 	return m, true
@@ -1522,19 +1633,30 @@ func (s *Server) resolveRotateAccount(accts []*AccountState, requested string, h
 	}
 
 	// Two-pass selection:
-	// Pass 0: Prefer an account that is ready AND not currently busy.
-	// Pass 1: If all ready accounts are busy, accept a busy account to queue.
-	for pass := 0; pass < 2; pass++ {
-		for i := 0; i < len(accts); i++ {
-			a := at(i)
-			if _, ok := s.accountReady(a, requested); ok {
-				if pass == 0 && s.isAccountBusy(a.ID) {
-					continue
-				}
-				s.setRotateCursor(a.ID)
-				return a
+	// Pass 0: Prefer an account that is ready AND completely idle (load == 0).
+	// Pass 1: If all ready accounts have active streams, pick the least-loaded ready account.
+	for i := 0; i < len(accts); i++ {
+		a := at(i)
+		if _, ok := s.accountReady(a, requested); ok && s.accountActiveLoad(a) == 0 {
+			s.setRotateCursor(a.ID)
+			return a
+		}
+	}
+	var bestBusy *AccountState
+	bestBusyLoad := 0
+	for i := 0; i < len(accts); i++ {
+		a := at(i)
+		if _, ok := s.accountReady(a, requested); ok {
+			load := s.accountActiveLoad(a)
+			if bestBusy == nil || load < bestBusyLoad {
+				bestBusy = a
+				bestBusyLoad = load
 			}
 		}
+	}
+	if bestBusy != nil {
+		s.setRotateCursor(bestBusy.ID)
+		return bestBusy
 	}
 
 	return diagnosticChatAccount(accts, requested, start)
@@ -1543,25 +1665,39 @@ func (s *Server) resolveRotateAccount(accts []*AccountState, requested string, h
 // pickRotateFallback advances the rotation from the failed account to the next
 // one that can serve the request, wrapping around the list.
 func (s *Server) pickRotateFallback(accts []*AccountState, tried map[string]bool, originGroup string, requested string) (*AccountState, *gemini.ModelInfo) {
+	return s.pickRotateFallbackInternal(accts, tried, originGroup, requested, false)
+}
+
+func (s *Server) pickRotateFallbackInternal(accts []*AccountState, tried map[string]bool, originGroup string, requested string, ignoreConcurrency bool) (*AccountState, *gemini.ModelInfo) {
 	if len(accts) == 0 {
 		return nil, nil
 	}
 	start := s.rotateIndex(accts)
 	at := func(i int) *AccountState { return accts[(start+i)%len(accts)] }
-	for pass := 0; pass < 2; pass++ {
+	passes := 2
+	if ignoreConcurrency {
+		passes = 1
+	}
+	for pass := 0; pass < passes; pass++ {
 		for i := 1; i <= len(accts); i++ {
 			cand := at(i)
 			if !canTryFallback(cand, tried, originGroup) {
 				continue
 			}
-			m, ok := s.accountReady(cand, requested)
+			m, ok := s.accountReadyInternal(cand, requested, ignoreConcurrency)
 			if !ok {
 				continue
 			}
-			if pass == 0 && s.isAccountBusy(cand.ID) {
+			if !ignoreConcurrency && pass == 0 && s.accountActiveLoad(cand) > 0 {
 				continue
 			}
-			if s.checkAccountRateLimit(cand) != nil {
+			var err error
+			if ignoreConcurrency {
+				err = s.checkAccountRPMOnly(cand)
+			} else {
+				err = s.checkAccountRateLimit(cand)
+			}
+			if err != nil {
 				continue
 			}
 			s.setRotateCursor(cand.ID)
@@ -1746,7 +1882,8 @@ type preparedGeneration struct {
 	// limits are the OpenAI controls Gemini Web cannot express: output budget,
 	// stop sequences, and structured-output intent. They are enforced on the
 	// assembled answer in the request handler.
-	limits answerLimits
+	limits         answerLimits
+	initialRelease func()
 }
 
 func (s *Server) prepareGeneration(
@@ -1801,90 +1938,119 @@ func (s *Server) prepareGeneration(
 	}
 
 	var (
-		account *AccountState
-		model   *gemini.ModelInfo
-		mid     string
-		lastErr error
+		account        *AccountState
+		model          *gemini.ModelInfo
+		mid            string
+		initialRelease func()
+		lastErr        error
 	)
-	rejected := make(map[string]bool, len(candidatePool))
-	maxTries := 1
-	if scope.AccountID == "" && len(candidatePool) > 1 {
-		maxTries = len(candidatePool)
+	var waitDeadline time.Time
+	if cfg.ConcurrencyWaitTimeout > 0 {
+		waitDeadline = time.Now().Add(cfg.ConcurrencyWaitTimeout)
 	}
-	for tryIdx := 0; tryIdx < maxTries; tryIdx++ {
-		var poolSlice []*AccountState
-		if len(rejected) == 0 {
-			poolSlice = accts
-		} else {
-			poolSlice = make([]*AccountState, 0, len(accts))
-			for _, a := range accts {
-				if a != nil && !rejected[a.ID] {
-					poolSlice = append(poolSlice, a)
+	maxWaiters := max(len(candidatePool), 1) * max(cfg.MaxQueueDepth, 4)
+
+	for {
+		rejected := make(map[string]bool, len(candidatePool))
+		sawConcurrencyLimit := false
+		maxTries := 1
+		if scope.AccountID == "" && len(candidatePool) > 1 {
+			maxTries = len(candidatePool)
+		}
+		for tryIdx := 0; tryIdx < maxTries; tryIdx++ {
+			var poolSlice []*AccountState
+			if len(rejected) == 0 {
+				poolSlice = accts
+			} else {
+				poolSlice = make([]*AccountState, 0, len(accts))
+				for _, a := range accts {
+					if a != nil && !rejected[a.ID] {
+						poolSlice = append(poolSlice, a)
+					}
 				}
 			}
-		}
-		cand := s.resolveChatAccount(poolSlice, scope, requested, hasher)
-		if cand == nil {
+			cand := s.resolveChatAccount(poolSlice, scope, requested, hasher)
+			if cand == nil {
+				break
+			}
+			rejected[cand.ID] = true
+			if bErr := accountBlockedError(cand); bErr != nil {
+				lastErr = bErr
+				if scope.AccountID != "" {
+					return nil, bErr
+				}
+				continue
+			}
+			cand.mu.RLock()
+			hasModels := len(cand.Models) > 0
+			cand.mu.RUnlock()
+			if !hasModels {
+				s.RefreshAccount(ctx, cand, false)
+			}
+			cand.mu.RLock()
+			hasModels = len(cand.Models) > 0
+			mErr := cand.ModelsError
+			cand.mu.RUnlock()
+			if !hasModels && mErr != nil {
+				lastErr = mErr
+				if scope.AccountID != "" {
+					return nil, mErr
+				}
+				continue
+			}
+			m := resolveModelOnAccount(cand, requested)
+			if m == nil {
+				reqLabel := requested
+				if reqLabel == "" {
+					reqLabel = "(unspecified)"
+				}
+				notFoundErr := transport.NewUpstreamError(fmt.Sprintf("account %s cannot serve model %s", cand.ID, reqLabel), 404, "model_not_found", nil, nil)
+				if lastErr == nil {
+					lastErr = notFoundErr
+				}
+				if scope.AccountID != "" {
+					return nil, notFoundErr
+				}
+				continue
+			}
+			if qErr := s.checkPreFlightQuota(cand, *m, m.ModelName); qErr != nil {
+				lastErr = qErr
+				if scope.AccountID != "" {
+					return nil, qErr
+				}
+				continue
+			}
+			rel, rErr := s.checkAndReserveAccountStream(cand, true)
+			if rErr != nil {
+				lastErr = rErr
+				if isConcurrencyLimitError(rErr) {
+					sawConcurrencyLimit = true
+				}
+				if scope.AccountID != "" && !isConcurrencyLimitError(rErr) {
+					return nil, rErr
+				}
+				if scope.AccountID != "" {
+					break
+				}
+				continue
+			}
+			account = cand
+			model = m
+			mid = m.ModelName
+			initialRelease = rel
 			break
 		}
-		rejected[cand.ID] = true
-		if bErr := accountBlockedError(cand); bErr != nil {
-			lastErr = bErr
-			if scope.AccountID != "" {
-				return nil, bErr
-			}
-			continue
+		if account != nil || !sawConcurrencyLimit || waitDeadline.IsZero() {
+			break
 		}
-		cand.mu.RLock()
-		hasModels := len(cand.Models) > 0
-		cand.mu.RUnlock()
-		if !hasModels {
-			s.RefreshAccount(ctx, cand, false)
+		waited, wErr := s.waitForAccountSlot(ctx, waitDeadline, maxWaiters)
+		if wErr != nil {
+			return nil, wErr
 		}
-		cand.mu.RLock()
-		hasModels = len(cand.Models) > 0
-		mErr := cand.ModelsError
-		cand.mu.RUnlock()
-		if !hasModels && mErr != nil {
-			lastErr = mErr
-			if scope.AccountID != "" {
-				return nil, mErr
-			}
-			continue
+		if !waited {
+			break
 		}
-		m := resolveModelOnAccount(cand, requested)
-		if m == nil {
-			reqLabel := requested
-			if reqLabel == "" {
-				reqLabel = "(unspecified)"
-			}
-			notFoundErr := transport.NewUpstreamError(fmt.Sprintf("account %s cannot serve model %s", cand.ID, reqLabel), 404, "model_not_found", nil, nil)
-			if lastErr == nil {
-				lastErr = notFoundErr
-			}
-			if scope.AccountID != "" {
-				return nil, notFoundErr
-			}
-			continue
-		}
-		if qErr := s.checkPreFlightQuota(cand, *m, m.ModelName); qErr != nil {
-			lastErr = qErr
-			if scope.AccountID != "" {
-				return nil, qErr
-			}
-			continue
-		}
-		if rErr := s.checkAccountRateLimit(cand); rErr != nil {
-			lastErr = rErr
-			if scope.AccountID != "" {
-				return nil, rErr
-			}
-			continue
-		}
-		account = cand
-		model = m
-		mid = m.ModelName
-		break
+		lastErr = nil
 	}
 
 	if account == nil {
@@ -1935,6 +2101,9 @@ func (s *Server) prepareGeneration(
 		AllowOverflow:   cfg.HistoryOffload,
 	})
 	if err != nil {
+		if initialRelease != nil {
+			initialRelease()
+		}
 		return nil, err
 	}
 
@@ -2031,6 +2200,7 @@ func (s *Server) prepareGeneration(
 		cacheKey:            cacheKey,
 		cacheSplit:          cacheSplit,
 		limits:              parseAnswerLimits(body),
+		initialRelease:      initialRelease,
 	}, nil
 }
 

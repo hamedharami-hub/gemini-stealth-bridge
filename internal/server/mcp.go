@@ -457,6 +457,15 @@ func (s *Server) runSearchOnAccount(ctx context.Context, acct *AccountState, mod
 	if err != nil {
 		return "", nil, err
 	}
+	finish := prep.initialRelease
+	prep.initialRelease = nil
+	if finish == nil {
+		finish, err = s.beginAuxStreamWithWait(ctx, prep.account, true)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	defer finish()
 
 	opts := prep.opts
 	// A grounded search needs the same payload shape as a plain browser
@@ -476,11 +485,9 @@ func (s *Server) runSearchOnAccount(ctx context.Context, acct *AccountState, mod
 		sources     []gemini.GroundingSource
 		candidateID string
 	)
-	finish, err := s.beginAuxStream(prep.account)
-	if err != nil {
-		return "", nil, err
+	if pErr := s.paceUpstreamDispatch(ctx, prep.account); pErr != nil {
+		return "", nil, pErr
 	}
-	defer finish()
 	client := s.clientFor(prep.account)
 	upstream, streamErr := client.StreamGenerateLive(ctx, query, opts, func(update *gemini.LineParseResult) error {
 		sources = gemini.MergeGroundingSources(sources, update.GroundingSources)

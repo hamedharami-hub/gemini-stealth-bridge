@@ -14,6 +14,7 @@ import (
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/gemini"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/prompt"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/toolbridge"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
 )
 
 const (
@@ -290,6 +291,20 @@ func (s *Server) saveSessionContinuation(
 	oaCalls []toolbridge.OpenAIToolCall,
 	cid, rid, rcid, contextToken string,
 ) {
+	s.saveSessionContinuationWithHasher(accountID, modelID, messages, toolsRaw, toolChoiceRaw, nil, content, oaCalls, cid, rid, rcid, contextToken)
+}
+
+func (s *Server) saveSessionContinuationWithHasher(
+	accountID string,
+	modelID string,
+	messages []map[string]any,
+	toolsRaw any,
+	toolChoiceRaw any,
+	hasher *prompt.HistoryHasher,
+	content any,
+	oaCalls []toolbridge.OpenAIToolCall,
+	cid, rid, rcid, contextToken string,
+) {
 	if !s.cfgSnapshot().SessionCache || cid == "" || rid == "" || rcid == "" {
 		return
 	}
@@ -317,11 +332,22 @@ func (s *Server) saveSessionContinuation(
 			"content": content,
 		}
 	}
-	nextHistory := make([]map[string]any, 0, len(messages)+1)
-	nextHistory = append(nextHistory, messages...)
-	nextHistory = append(nextHistory, replyMsg)
-	nextKey := prompt.HashHistoryWithTools(accountID, modelID, nextHistory, toolsRaw, toolChoiceRaw)
+	var nextKey string
+	if hasher != nil && hasher.Len() == len(messages) {
+		nextKey = hasher.HashWithAppended(accountID, modelID, replyMsg)
+	} else {
+		nextHistory := make([]map[string]any, 0, len(messages)+1)
+		nextHistory = append(nextHistory, messages...)
+		nextHistory = append(nextHistory, replyMsg)
+		nextKey = prompt.HashHistoryWithTools(accountID, modelID, nextHistory, toolsRaw, toolChoiceRaw)
+	}
 	s.putSessionCache(nextKey, gemini.BuildContinuationMetadata(cid, rid, rcid, contextToken))
+}
+
+type inflightUpload struct {
+	done chan struct{}
+	file gemini.UploadedFile
+	err  error
 }
 
 func (s *Server) getUploadCache(key string) (gemini.UploadedFile, bool) {
@@ -369,6 +395,47 @@ func (s *Server) uploadAttachments(
 	return files, nil
 }
 
+func (s *Server) doSingleFlightUpload(ctx context.Context, cacheKey string, fn func() (gemini.UploadedFile, error)) (gemini.UploadedFile, error) {
+	if cached, ok := s.getUploadCache(cacheKey); ok {
+		return cached, nil
+	}
+	s.uploadFlightMu.Lock()
+	if s.uploadInFlight == nil {
+		s.uploadInFlight = make(map[string]*inflightUpload)
+	}
+	if flight, exists := s.uploadInFlight[cacheKey]; exists {
+		s.uploadFlightMu.Unlock()
+		select {
+		case <-flight.done:
+			if flight.err == nil {
+				return flight.file, nil
+			}
+		case <-ctx.Done():
+			return gemini.UploadedFile{}, transport.NewUpstreamError("request cancelled", 499, "client_cancelled", nil, ctx.Err())
+		}
+		if cached, ok := s.getUploadCache(cacheKey); ok {
+			return cached, nil
+		}
+		return fn()
+	}
+	flight := &inflightUpload{done: make(chan struct{})}
+	s.uploadInFlight[cacheKey] = flight
+	s.uploadFlightMu.Unlock()
+
+	uf, err := fn()
+	if err == nil {
+		s.putUploadCache(cacheKey, uf)
+	}
+	flight.file = uf
+	flight.err = err
+	close(flight.done)
+
+	s.uploadFlightMu.Lock()
+	delete(s.uploadInFlight, cacheKey)
+	s.uploadFlightMu.Unlock()
+	return uf, err
+}
+
 func (s *Server) uploadCached(ctx context.Context, acctID string, c UpstreamClient, att prompt.AttachmentPart) (gemini.UploadedFile, error) {
 	if len(att.Data) == 0 && att.RemoteURL != "" {
 		urlSum := sha256.Sum256([]byte(att.RemoteURL))
@@ -376,25 +443,21 @@ func (s *Server) uploadCached(ctx context.Context, acctID string, c UpstreamClie
 		if cachedURL, okURL := s.getUploadCache(urlKey); okURL {
 			return cachedURL, nil
 		}
-		var (
-			fetched *prompt.AttachmentPart
-			err     error
-		)
-		if att.ContentType == "" || strings.HasPrefix(strings.ToLower(att.ContentType), "image/") {
-			fetched, err = prompt.FetchRemoteImage(ctx, att.RemoteURL, 0)
-		} else {
-			fetched, err = prompt.FetchRemoteAttachment(ctx, att.RemoteURL, 0)
-		}
-		if err != nil {
-			return gemini.UploadedFile{}, err
-		}
-		att = *fetched
-		uf, err := s.uploadCachedBytes(ctx, acctID, c, att)
-		if err != nil {
-			return gemini.UploadedFile{}, err
-		}
-		s.putUploadCache(urlKey, uf)
-		return uf, nil
+		return s.doSingleFlightUpload(ctx, urlKey, func() (gemini.UploadedFile, error) {
+			var (
+				fetched *prompt.AttachmentPart
+				err     error
+			)
+			if att.ContentType == "" || strings.HasPrefix(strings.ToLower(att.ContentType), "image/") {
+				fetched, err = prompt.FetchRemoteImage(ctx, att.RemoteURL, 0)
+			} else {
+				fetched, err = prompt.FetchRemoteAttachment(ctx, att.RemoteURL, 0)
+			}
+			if err != nil {
+				return gemini.UploadedFile{}, err
+			}
+			return s.uploadCachedBytes(ctx, acctID, c, *fetched)
+		})
 	}
 	return s.uploadCachedBytes(ctx, acctID, c, att)
 }
@@ -403,17 +466,9 @@ func (s *Server) uploadCachedBytes(ctx context.Context, acctID string, c Upstrea
 	sum := sha256.Sum256(att.Data)
 	cacheKey := acctID + ":" + hex.EncodeToString(sum[:])
 
-	if cached, ok := s.getUploadCache(cacheKey); ok {
-		return cached, nil
-	}
-
-	uf, err := c.UploadFile(ctx, att.Data, att.Filename, att.ContentType)
-	if err != nil {
-		return gemini.UploadedFile{}, err
-	}
-
-	s.putUploadCache(cacheKey, uf)
-	return uf, nil
+	return s.doSingleFlightUpload(ctx, cacheKey, func() (gemini.UploadedFile, error) {
+		return c.UploadFile(ctx, att.Data, att.Filename, att.ContentType)
+	})
 }
 
 func (s *Server) putUploadCache(cacheKey string, uf gemini.UploadedFile) {

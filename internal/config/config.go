@@ -52,6 +52,8 @@ type Config struct {
 	MaxSessions             int
 	MaxQueueDepth           int
 	SessionWaitTimeout      time.Duration
+	ConcurrencyWaitTimeout  time.Duration
+	DispatchPaceInterval    time.Duration
 	ProxyURL                string
 	ImpersonateProfile      string
 	DefaultThinking         int
@@ -331,10 +333,12 @@ func FromEnv() *Config {
 		StallTimeout:            time.Duration(lookupPositiveInt("BRIDGE_STALL_TIMEOUT_MS", 90000, 1000)) * time.Millisecond,
 		NoFrameTimeout:          time.Duration(lookupPositiveInt("BRIDGE_NO_FRAME_TIMEOUT_MS", 180000, 1000)) * time.Millisecond,
 		NoFrameTimeoutExplicit:  lookup("BRIDGE_NO_FRAME_TIMEOUT_MS") != "",
-		IdleSessionTimeout:      time.Duration(lookupPositiveInt("BRIDGE_IDLE_SESSION_MS", 180000, 1000)) * time.Millisecond,
+		IdleSessionTimeout:      time.Duration(lookupPositiveInt("BRIDGE_IDLE_SESSION_MS", 1800000, 1000)) * time.Millisecond,
 		MaxSessions:             lookupPositiveInt("BRIDGE_MAX_SESSIONS", 16, 1),
-		MaxQueueDepth:           lookupPositiveInt("BRIDGE_MAX_QUEUE", 4, 1),
-		SessionWaitTimeout:      time.Duration(lookupPositiveInt("BRIDGE_SESSION_WAIT_MS", 10000, 100)) * time.Millisecond,
+		MaxQueueDepth:           lookupPositiveInt("BRIDGE_MAX_QUEUE", 8, 1),
+		SessionWaitTimeout:      time.Duration(lookupPositiveInt("BRIDGE_SESSION_WAIT_MS", 15000, 100)) * time.Millisecond,
+		ConcurrencyWaitTimeout:  time.Duration(lookupNonNegInt("BRIDGE_CONCURRENCY_WAIT_MS", 15000)) * time.Millisecond,
+		DispatchPaceInterval:    time.Duration(lookupNonNegInt("BRIDGE_DISPATCH_PACE_MS", 0)) * time.Millisecond,
 		ProxyURL:                lookup("BRIDGE_PROXY_SERVER"),
 		ImpersonateProfile:      impersonate,
 		DefaultThinking:         defThink,
