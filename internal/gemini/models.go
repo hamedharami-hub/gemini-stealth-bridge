@@ -187,6 +187,101 @@ func ParseThinkingPolicy(policy any) map[int][]string {
 	return out
 }
 
+var policySlugSepRe = regexp.MustCompile(`[^a-z0-9.]+`)
+
+func policyAliasSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ToLower(s)
+	s = strings.TrimSpace(strings.TrimPrefix(s, "gemini-"))
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "&", " and ")
+	slug := policySlugSepRe.ReplaceAllString(s, "-")
+	slug = strings.Trim(slug, "-.")
+	for strings.HasPrefix(slug, "gemini-") {
+		slug = strings.Trim(strings.TrimPrefix(slug, "gemini-"), "-.")
+	}
+	if slug == "" || slug == "gemini" {
+		return ""
+	}
+	return "gemini-" + slug
+}
+
+// ParsePolicyModelAliases extracts unambiguous gemini-* model aliases from the
+// otAQ7b field 24 policy descriptor rows, keyed by modelNumber. When upstream
+// renames a catalogue slot in field 15 (e.g. "4 Carbon" on modelNumber 8) while
+// field 24 still names the active model ("argon", "Argon", "4 Argon",
+// "Code & analysis"), these aliases keep the policy-named slugs resolvable.
+// Any slug (including index 12 role labels) shared across more than one
+// modelNumber is dropped so aliases are never ambiguous between models.
+func ParsePolicyModelAliases(raw any) map[int][]string {
+	out := make(map[int][]string)
+	rows, ok := raw.([]any)
+	if !ok || len(rows) < 2 {
+		return out
+	}
+	entries, ok := rows[1].([]any)
+	if !ok {
+		return out
+	}
+	nameIndices := []int{5, 3, 4, 12}
+	candidates := make(map[int][]string)
+	seenPerModel := make(map[int]map[string]bool)
+	slugOwner := make(map[string]int) // >0: unique modelNumber, -1: shared across multiple modelNumbers
+
+	for _, entryAny := range entries {
+		entry, ok := entryAny.([]any)
+		if !ok || len(entry) < 1 {
+			continue
+		}
+		desc, ok := entry[0].([]any)
+		if !ok {
+			continue
+		}
+		modelNumber, ok := intAt(desc, 1)
+		if !ok || modelNumber <= 0 {
+			continue
+		}
+		seen := seenPerModel[modelNumber]
+		if seen == nil {
+			seen = make(map[string]bool, 4)
+			seenPerModel[modelNumber] = seen
+		}
+		for _, idx := range nameIndices {
+			slug := policyAliasSlug(stringAt(desc, idx))
+			if slug == "" {
+				continue
+			}
+			if prev, exists := slugOwner[slug]; !exists {
+				slugOwner[slug] = modelNumber
+			} else if prev != modelNumber {
+				slugOwner[slug] = -1
+			}
+			if !seen[slug] {
+				seen[slug] = true
+				candidates[modelNumber] = append(candidates[modelNumber], slug)
+			}
+		}
+	}
+
+	for modelNumber, slugs := range candidates {
+		kept := make([]string, 0, len(slugs))
+		for _, slug := range slugs {
+			if slugOwner[slug] == modelNumber {
+				kept = append(kept, slug)
+			}
+		}
+		if len(kept) > 0 {
+			out[modelNumber] = kept
+		}
+	}
+	return out
+}
+
 // pickDefaultEffort returns the level to advertise as default for a model that
 // lists levels. Google documents medium as the default where a model offers it;
 // otherwise the model's own ordering decides, so the answer is always a level the
@@ -383,19 +478,27 @@ func BuildModelHeader(m ModelInfo, thinkLvl int, fSid string) string {
 // knownModelPrefixes lists router/provider prefixes stripped before matching a model name.
 var knownModelPrefixes = []string{
 	"gsb/",
+	"gemini-web/",
 	"google/",
 	"models/",
 	"vx/",
 	"vertex/",
 }
 
-// ParseModelRequest splits an incoming model identifier (e.g. "gsb/gemini-4-argon@think=high")
-// into its normalized model name ("gemini-4-argon") and optional inline thinking override ("high").
+// ParseModelRequest splits an incoming model identifier (e.g. "gsb/gemini-4-argon@think=high"
+// or "gemini-4-hydrogen:high") into its normalized model name ("gemini-4-argon") and optional
+// inline thinking override ("high").
 func ParseModelRequest(raw string) (cleanModel string, inlineThink string) {
 	s := strings.TrimSpace(raw)
 	if idx := strings.LastIndex(strings.ToLower(s), "@think="); idx >= 0 {
 		inlineThink = strings.TrimSpace(s[idx+len("@think="):])
 		s = strings.TrimSpace(s[:idx])
+	} else if colon := strings.LastIndexByte(s, ':'); colon > 0 {
+		suffix := strings.TrimSpace(s[colon+1:])
+		if normalizeEffortKey(suffix) != "" {
+			inlineThink = suffix
+			s = strings.TrimSpace(s[:colon])
+		}
 	}
 	lower := strings.ToLower(s)
 	for _, p := range knownModelPrefixes {

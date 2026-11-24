@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/cookies"
+	"github.com/azrinaldi/gemini-stealth-bridge/internal/toolbridge"
 	"github.com/azrinaldi/gemini-stealth-bridge/internal/transport"
 	fhttp "github.com/bogdanfinn/fhttp"
 	"io"
@@ -2766,5 +2767,113 @@ func TestPrewarmXSRFRefreshesApproachingExpiryAndVerifiesDiskAT(t *testing.T) {
 	}
 	if resp == nil || resp.UpstreamTTFBMs < 0 {
 		t.Fatalf("expected non-negative UpstreamTTFBMs on StreamResponse, got %+v", resp)
+	}
+}
+
+func TestSanitizeCandidateStripsElicitationsGroupNonStreamStreamingAndTruncatedDone(t *testing.T) {
+	fullRaw := "پاسخ دقیق شما آماده است.\n\n<ElicitationsGroup message=\"قدم بعدی چیست؟\">\n  <Elicitation label=\"بررسی گارانتی\" query=\"وضعیت گارانتی را بررسی کن\"/>\n  <Elicitation label=\"تماس با پشتیبانی\" query=\"شماره پشتیبانی سامسونگ\"/>\n</ElicitationsGroup>\n<Elicitation label=\"تکی\" query=\"تست\"/>\n</ElicitationsGroup>   \n"
+	gotText, _ := sanitizeCandidateTextAndThoughts(fullRaw, "", true)
+	if gotText != "پاسخ دقیق شما آماده است." {
+		t.Fatalf("non-stream sanitization failed: got %q", gotText)
+	}
+
+	baseAnswer := "آدرس رسمی پورتال تعمیرات پیدا شد."
+	chunks := []struct {
+		raw  string
+		done bool
+	}{
+		{baseAnswer + "\n\n<Elic", false},
+		{baseAnswer + "\n\n<ElicitationsGroup message=\"چه کاری انجام دهیم؟\"><Elicitation label=\"مشاهده سایت\"", false},
+		{baseAnswer + "\n\n<ElicitationsGroup message=\"چه کاری انجام دهیم؟\"><Elicitation label=\"مشاهده سایت\" query=\"باز کن\"/></ElicitationsGr", false},
+		{baseAnswer + "\n\n<ElicitationsGroup message=\"چه کاری انجام دهیم؟\"><Elicitation label=\"مشاهده سایت\" query=\"باز کن\"/></ElicitationsGroup>", true},
+	}
+	for i, ch := range chunks {
+		txt, _ := sanitizeCandidateTextAndThoughts(ch.raw, "", ch.done)
+		if txt != baseAnswer {
+			t.Fatalf("streaming chunk %d (done=%v) leaked or altered text: got %q, want %q", i, ch.done, txt, baseAnswer)
+		}
+	}
+
+	fullStream := baseAnswer + "\n\n<ElicitationsGroup message=\"پیشنهاد\"><Elicitation label=\"بله\" query=\"بله\"/></ElicitationsGroup>"
+	runes := []rune(fullStream)
+	tagFirstRune := len([]rune(baseAnswer+"\n\n")) + 1
+	for i := 1; i <= len(runes); i++ {
+		partial := string(runes[:i])
+		txt, _ := sanitizeCandidateTextAndThoughts(partial, "", false)
+		if strings.Contains(strings.ToLower(txt), "elicitation") || strings.Contains(txt, "<") {
+			t.Fatalf("rune %d leaked tag fragment: %q", i, txt)
+		}
+		if i >= tagFirstRune && txt != baseAnswer {
+			t.Fatalf("rune %d unexpected text while streaming tag: got %q, want %q", i, txt, baseAnswer)
+		}
+	}
+
+	truncatedGroup := baseAnswer + "\n\n<ElicitationsGroup message=\"ناتمام\"><Elicitation label=\"گزینه اول\""
+	if gotTrunc, _ := sanitizeCandidateTextAndThoughts(truncatedGroup, "", true); gotTrunc != baseAnswer {
+		t.Fatalf("truncated group on done=true leaked: got %q, want %q", gotTrunc, baseAnswer)
+	}
+	truncatedSingle := baseAnswer + "\n<Elicitation label=\"تکی ناتمام\""
+	if gotTruncSingle, _ := sanitizeCandidateTextAndThoughts(truncatedSingle, "", true); gotTruncSingle != baseAnswer {
+		t.Fatalf("truncated single tag on done=true leaked: got %q, want %q", gotTruncSingle, baseAnswer)
+	}
+
+	nestedAndPaired := "شروع متن سالم. <ElicitationsGroup id=\"outer\">بیرونی ۱<ElicitationsGroup id=\"inner\"><Elicitation label=\"الف\">گزینه الف</Elicitation attr=\"1\"></ElicitationsGroup extra=\"true\">بیرونی ۲</ElicitationsGroup><Elicitation label=\"تکی\"/> ادامه متن سالم. <Elicitation label=\"جفت\">متن دکمه</Elicitation>"
+	if gotNested, _ := sanitizeCandidateTextAndThoughts(nestedAndPaired, "", true); gotNested != "شروع متن سالم.  ادامه متن سالم." {
+		t.Fatalf("nested/paired elicitation strip failed: got %q", gotNested)
+	}
+
+	orphanWithPersianTail := "مقدمه پاسخ.\n<ElicitationsGroup message=\"پیشنهاد\">\nمتن فارسی مهم کاربر که در ادامه آمده و هرگز نباید حذف شود."
+	if gotStreamingOrphan, _ := sanitizeCandidateTextAndThoughts(orphanWithPersianTail, "", false); gotStreamingOrphan != "مقدمه پاسخ." {
+		t.Fatalf("expected !done to hold back open <ElicitationsGroup block, got %q", gotStreamingOrphan)
+	}
+	wantDoneOrphan := "مقدمه پاسخ.\n\nمتن فارسی مهم کاربر که در ادامه آمده و هرگز نباید حذف شود."
+	if gotDoneOrphan, _ := sanitizeCandidateTextAndThoughts(orphanWithPersianTail, "", true); gotDoneOrphan != wantDoneOrphan {
+		t.Fatalf("done=true swallowed Persian prose after orphan <ElicitationsGroup: got %q, want %q", gotDoneOrphan, wantDoneOrphan)
+	}
+
+	tools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": "web_search",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"q": map[string]any{"type": "string"}},
+					"required":   []any{"q"},
+				},
+			},
+		},
+	}
+	for _, choice := range []any{"auto", "required", map[string]any{"type": "function", "function": map[string]any{"name": "web_search"}}} {
+		rem, err := toolbridge.BuildToolReminder(tools, choice)
+		if err != nil {
+			t.Fatalf("BuildToolReminder(%v): %v", choice, err)
+		}
+		echoed := rem + "\n\nپاسخ نهایی بدون نشت یادآور."
+		if gotStream, _ := sanitizeCandidateTextAndThoughts(rem[:len(rem)/2], "", false); gotStream != "" {
+			t.Fatalf("expected partial echoed Tool reminder to be held back while streaming, got %q", gotStream)
+		}
+		if gotClean, _ := sanitizeCandidateTextAndThoughts(echoed, "", true); gotClean != "پاسخ نهایی بدون نشت یادآور." {
+			t.Fatalf("expected echoed Tool reminder (%v) to be completely stripped, got %q", choice, gotClean)
+		}
+	}
+}
+
+func TestSanitizeCandidateStripsWebUIWidgetTags(t *testing.T) {
+	raw := "Here is the standard way to say it:\n\n<Section title=\"Standard Greeting\">\n\n<TextBox subtext=\"Sobh bekheyr\" text=\"صبح بخیر\"/>\n\n* **Register:** universal greeting\n</Section>\n\n<Elicitations message=\"Helpful follow-ups:\">\n\n</Elicitations>\n"
+	got, _ := sanitizeCandidateTextAndThoughts(raw, "", true)
+	for _, leaked := range []string{"<Section", "</Section>", "<TextBox", "<Elicitations", "</Elicitations>"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("widget markup %q leaked: %q", leaked, got)
+		}
+	}
+	if !strings.Contains(got, "صبح بخیر") || !strings.Contains(got, "universal greeting") {
+		t.Fatalf("inner content was lost: %q", got)
+	}
+
+	for _, partial := range []string{"answer\n\n<Sec", "answer\n\n<TextB", "answer\n\n<Elicitations message=\"x"} {
+		if txt, _ := sanitizeCandidateTextAndThoughts(partial, "", false); txt != "answer" {
+			t.Fatalf("streaming held back %q -> %q, want %q", partial, txt, "answer")
+		}
 	}
 }

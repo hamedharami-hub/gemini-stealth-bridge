@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -472,14 +473,24 @@ func modelNames(models []gemini.ModelInfo) []string {
 
 func (s *Server) allModels() []gemini.ModelInfo {
 	accts := s.Accounts()
-	seen := make(map[string]bool)
+	seen := make(map[string]int)
 	var out []gemini.ModelInfo
 	for _, a := range accts {
 		a.mu.RLock()
 		for _, m := range a.Models {
-			if !seen[m.ModelName] {
-				seen[m.ModelName] = true
-				out = append(out, m)
+			if idx, ok := seen[m.ModelName]; !ok {
+				cp := m
+				cp.Aliases = slices.Clone(m.Aliases)
+				seen[m.ModelName] = len(out)
+				out = append(out, cp)
+			} else {
+				for _, al := range m.Aliases {
+					if al != "" && !strings.EqualFold(al, out[idx].ModelName) && !slices.ContainsFunc(out[idx].Aliases, func(existing string) bool {
+						return strings.EqualFold(existing, al)
+					}) {
+						out[idx].Aliases = append(out[idx].Aliases, al)
+					}
+				}
 			}
 		}
 		a.mu.RUnlock()
