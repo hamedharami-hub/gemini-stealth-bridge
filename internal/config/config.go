@@ -54,6 +54,7 @@ type Config struct {
 	SessionWaitTimeout      time.Duration
 	ConcurrencyWaitTimeout  time.Duration
 	DispatchPaceInterval    time.Duration
+	ErrorReplyFailover      bool
 	ProxyURL                string
 	ImpersonateProfile      string
 	DefaultThinking         int
@@ -339,6 +340,7 @@ func FromEnv() *Config {
 		SessionWaitTimeout:      time.Duration(lookupPositiveInt("BRIDGE_SESSION_WAIT_MS", 15000, 100)) * time.Millisecond,
 		ConcurrencyWaitTimeout:  time.Duration(lookupNonNegInt("BRIDGE_CONCURRENCY_WAIT_MS", 15000)) * time.Millisecond,
 		DispatchPaceInterval:    time.Duration(lookupNonNegInt("BRIDGE_DISPATCH_PACE_MS", 0)) * time.Millisecond,
+		ErrorReplyFailover:      lookupBool("BRIDGE_ERROR_REPLY_FAILOVER", false),
 		ProxyURL:                lookup("BRIDGE_PROXY_SERVER"),
 		ImpersonateProfile:      impersonate,
 		DefaultThinking:         defThink,

@@ -1420,33 +1420,49 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					continue
 				}
 				if errCode == "upstream_error_reply" {
-					if !errorReplyRetried {
-						errorReplyRetried = true
-						freshSocketNext = true
-						rebootstrapNext = true
-						opts.Metadata = nil
-						opts.Files = nil
-						select {
-						case <-time.After(100 * time.Millisecond):
-						case <-ctx.Done():
-						}
-						if len(fullPrompt) > 80000 {
-							if compacted, extraOverflow, cErr := prompt.FlattenMessages(messages, toolsRaw, toolChoiceRaw, prompt.FlattenOptions{
-								StartIndex:      0,
-								MaxPromptChars:  65000,
-								MaxOldToolChars: 8000,
-								AllowOverflow:   cfg.HistoryOffload,
-							}); cErr == nil {
-								curPrompt = appendErrorReplyRecoveryNote(compacted, hasTools)
-								attachmentParts = make([]prompt.AttachmentPart, 0, len(extraOverflow)+len(imageParts))
-								attachmentParts = append(attachmentParts, extraOverflow...)
-								attachmentParts = append(attachmentParts, imageParts...)
-								continue
+					canSwitch := cfg.ErrorReplyFailover && scope.AccountID == ""
+					if !errorReplyRetried || canSwitch {
+						switched := false
+						if canSwitch {
+							if nextAcct, nextModel := s.pickFallbackAccountOrQueue(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
+								triedAccounts[nextAcct.ID] = true
+								assignAccount(nextAcct, nextModel)
+								lastRetryReason = "upstream_error_reply"
+								switched = true
 							}
 						}
-						curPrompt = appendErrorReplyRecoveryNote(fullPrompt, hasTools)
-						attachmentParts = fullAttachmentParts
-						continue
+						if !switched && errorReplyRetried {
+							// Already retried once on the same account and no untried fallback remains.
+						} else {
+							if !switched {
+								errorReplyRetried = true
+								freshSocketNext = true
+								rebootstrapNext = true
+							}
+							opts.Metadata = nil
+							opts.Files = nil
+							select {
+							case <-time.After(100 * time.Millisecond):
+							case <-ctx.Done():
+							}
+							if len(fullPrompt) > 80000 {
+								if compacted, extraOverflow, cErr := prompt.FlattenMessages(messages, toolsRaw, toolChoiceRaw, prompt.FlattenOptions{
+									StartIndex:      0,
+									MaxPromptChars:  65000,
+									MaxOldToolChars: 8000,
+									AllowOverflow:   cfg.HistoryOffload,
+								}); cErr == nil {
+									curPrompt = appendErrorReplyRecoveryNote(compacted, hasTools)
+									attachmentParts = make([]prompt.AttachmentPart, 0, len(extraOverflow)+len(imageParts))
+									attachmentParts = append(attachmentParts, extraOverflow...)
+									attachmentParts = append(attachmentParts, imageParts...)
+									continue
+								}
+							}
+							curPrompt = appendErrorReplyRecoveryNote(fullPrompt, hasTools)
+							attachmentParts = fullAttachmentParts
+							continue
+						}
 					}
 				}
 				if errCode == "empty_upstream_response" {

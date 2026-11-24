@@ -438,3 +438,57 @@ func TestPerEgressDispatchPacerStaggersSameIPNotDifferentProxies(t *testing.T) {
 		t.Fatalf("expected distinct-proxy account a3 to dispatch immediately without waiting on direct IP, got delta %v", diffDiffProxy)
 	}
 }
+
+func TestErrorReplyFailoverSwitchesToHealthyAccountWhenEnabled(t *testing.T) {
+	cfg := config.Load()
+	cfg.HomeDir = t.TempDir()
+	cfg.DispatchPaceInterval = 0
+	cfg.APIKey = "public"
+	cfg.AccountTokens = nil
+	cfg.AccountStrategy = "fill-first"
+	cfg.AccountPriority = []string{"softblocked", "healthy"}
+	cfg.ErrorReplyFailover = true
+	cfg.MaxAttempts = 3
+	cfg.MaxUpstreamAttempts = 3
+	srv := New(cfg)
+	t.Cleanup(srv.FlushSessionCacheNow)
+
+	softBlocked := &mockUpstream{
+		streamFn: func(ctx context.Context, _ string, _ gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+			_ = onFrame(&gemini.LineParseResult{
+				CID: "c1", RID: "r1", AnsweredModelID: testModel.ModelID,
+				Frames: []gemini.Frame{makeFrame("به‌عنوان مدل زبان، برای کمک در این مورد طراحی نشده‌ام.", "", true, testModel.ModelID)},
+			})
+			return &gemini.StreamResponse{Status: 200, CID: "c1", RID: "r1"}, nil
+		},
+	}
+	healthy := &mockUpstream{
+		streamFn: func(ctx context.Context, _ string, _ gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+			_ = onFrame(&gemini.LineParseResult{
+				CID: "c2", RID: "r2", AnsweredModelID: testModel.ModelID,
+				Frames: []gemini.Frame{makeFrame("پاسخ واقعی و کامل روی اکانت دوم", "", true, testModel.ModelID)},
+			})
+			return &gemini.StreamResponse{Status: 200, CID: "c2", RID: "r2"}, nil
+		},
+	}
+
+	a1 := &AccountState{ID: "softblocked", Email: "s@example.com", Models: []gemini.ModelInfo{testModel}, Capacity: 2, ModelsAt: time.Now(), Client: softBlocked}
+	a2 := &AccountState{ID: "healthy", Email: "h@example.com", Models: []gemini.ModelInfo{testModel}, Capacity: 2, ModelsAt: time.Now(), Client: healthy}
+	srv.SetAccounts([]*AccountState{a1, a2})
+
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"model":    testModel.ModelName,
+		"messages": []any{map[string]any{"role": "user", "content": "سلام"}},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "پاسخ واقعی و کامل روی اکانت دوم") {
+		t.Fatalf("expected failover to healthy account on Persian canned refusal, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if gotAcct := rec.Header().Get("X-GSB-Account"); gotAcct != "healthy" {
+		t.Fatalf("expected X-GSB-Account=healthy after failover, got %q", gotAcct)
+	}
+}
