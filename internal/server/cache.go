@@ -376,7 +376,15 @@ func (s *Server) uploadCached(ctx context.Context, acctID string, c UpstreamClie
 		if cachedURL, okURL := s.getUploadCache(urlKey); okURL {
 			return cachedURL, nil
 		}
-		fetched, err := prompt.FetchRemoteImage(ctx, att.RemoteURL, 0)
+		var (
+			fetched *prompt.AttachmentPart
+			err     error
+		)
+		if att.ContentType == "" || strings.HasPrefix(strings.ToLower(att.ContentType), "image/") {
+			fetched, err = prompt.FetchRemoteImage(ctx, att.RemoteURL, 0)
+		} else {
+			fetched, err = prompt.FetchRemoteAttachment(ctx, att.RemoteURL, 0)
+		}
 		if err != nil {
 			return gemini.UploadedFile{}, err
 		}

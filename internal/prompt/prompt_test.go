@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -258,5 +259,138 @@ func TestBoundOldToolTextPreservesRuneBoundaries(t *testing.T) {
 	}
 	if got := BoundOldToolText(text, len(text), ""); got != text {
 		t.Fatalf("expected text at byte budget unchanged, got %q", got)
+	}
+}
+
+func TestHashHistoryStabilizesPiModeReminders(t *testing.T) {
+	turn1 := []map[string]any{
+		{"role": "user", "content": "Execute step 1 and 2"},
+		{"role": "user", "content": "[PI PLAN CURRENT MODE] Planning is OFF.\nRemaining steps:\n1. Step one\n2. Step two"},
+		{"role": "user", "content": "[PI TEAM CURRENT MODE] Team mode is OFF."},
+		{"role": "assistant", "content": nil, "tool_calls": []any{
+			map[string]any{
+				"id":   "call_1",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "bash",
+					"arguments": `{"command":"echo 1"}`,
+				},
+			},
+		}},
+	}
+	turn2Prefix := []map[string]any{
+		{"role": "user", "content": "Execute step 1 and 2"},
+		{"role": "user", "content": "[PI PLAN CURRENT MODE] Planning is OFF.\nRemaining steps:\n2. Step two"},
+		{"role": "user", "content": "[PI TEAM CURRENT MODE] Team mode is OFF."},
+		{"role": "assistant", "content": nil, "tool_calls": []any{
+			map[string]any{
+				"id":   "call_1",
+				"type": "function",
+				"function": map[string]any{
+					"name":      "bash",
+					"arguments": `{"command":"echo 1"}`,
+				},
+			},
+		}},
+		{"role": "tool", "tool_call_id": "call_1", "name": "bash", "content": "1"},
+	}
+
+	h1 := HashHistoryWithTools("acct", "gemini-4-hydrogen", turn1, nil, "auto")
+	h2Prefix := NewHistoryHasher(turn2Prefix, nil, "auto").HashPrefix("acct", "gemini-4-hydrogen", len(turn1))
+	if h1 != h2Prefix {
+		t.Fatalf("expected [PI PLAN CURRENT MODE] checklist update not to break SessionCache prefix hash: %s != %s", h1, h2Prefix)
+	}
+}
+
+func TestExtractAttachmentPartsSupportsPDFAudioVideoAndFiles(t *testing.T) {
+	pdfBytes := []byte("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF")
+	wavBytes := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00")
+	mp4Bytes := []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2")
+
+	pdfB64 := base64.StdEncoding.EncodeToString(pdfBytes)
+	wavB64 := base64.StdEncoding.EncodeToString(wavBytes)
+	mp4B64 := base64.StdEncoding.EncodeToString(mp4Bytes)
+
+	messages := []map[string]any{
+		{
+			"role": "user",
+			"content": []any{
+				map[string]any{"type": "text", "text": "Inspect all attachments"},
+				map[string]any{
+					"type": "file",
+					"file": map[string]any{
+						"filename":  "spec.pdf",
+						"file_data": "data:application/pdf;base64," + pdfB64,
+					},
+				},
+				map[string]any{
+					"type": "input_audio",
+					"input_audio": map[string]any{
+						"data":   wavB64,
+						"format": "wav",
+					},
+				},
+				map[string]any{
+					"type": "input_video",
+					"video": map[string]any{
+						"data":      mp4B64,
+						"mime_type": "video/mp4",
+					},
+				},
+				map[string]any{
+					"type": "document",
+					"source": map[string]any{
+						"type":       "base64",
+						"media_type": "application/pdf",
+						"data":       pdfB64,
+					},
+				},
+			},
+		},
+	}
+
+	parts := ExtractImageParts(messages)
+	if len(parts) != 4 {
+		t.Fatalf("expected 4 extracted attachments, got %d", len(parts))
+	}
+	if parts[0].ContentType != "application/pdf" || parts[0].Filename != "spec.pdf" {
+		t.Fatalf("unexpected part 0: %+v", parts[0])
+	}
+	if parts[1].ContentType != "audio/wav" || parts[1].Filename != "audio_2.wav" {
+		t.Fatalf("unexpected part 1: %+v", parts[1])
+	}
+	if parts[2].ContentType != "video/mp4" || parts[2].Filename != "video_3.mp4" {
+		t.Fatalf("unexpected part 2: %+v", parts[2])
+	}
+	if parts[3].ContentType != "application/pdf" || parts[3].Filename != "document_4.pdf" {
+		t.Fatalf("unexpected part 3: %+v", parts[3])
+	}
+
+	flattened, _, err := FlattenMessages(messages, nil, nil, FlattenOptions{})
+	if err != nil {
+		t.Fatalf("FlattenMessages failed: %v", err)
+	}
+	if !strings.Contains(flattened, "[Attached file #1: spec.pdf (application/pdf)]") ||
+		!strings.Contains(flattened, "[Attached file #2: audio_2.wav (audio/wav)]") ||
+		!strings.Contains(flattened, "[Attached file #3: video_3.mp4 (video/mp4)]") {
+		t.Fatalf("expected attachment placeholders in flattened prompt, got:\n%s", flattened)
+	}
+
+	altMsgs := []map[string]any{
+		{
+			"role": "user",
+			"content": []any{
+				map[string]any{
+					"type": "file",
+					"file": map[string]any{
+						"filename":  "spec.pdf",
+						"file_data": "data:application/pdf;base64," + base64.StdEncoding.EncodeToString([]byte("%PDF-1.4 different")),
+					},
+				},
+			},
+		},
+	}
+	if HashHistoryWithTools("acct", "gemini-4-hydrogen", messages[:1], nil, nil) == HashHistoryWithTools("acct", "gemini-4-hydrogen", altMsgs, nil, nil) {
+		t.Fatal("expected distinct file contents to produce distinct SessionCache hashes")
 	}
 }
