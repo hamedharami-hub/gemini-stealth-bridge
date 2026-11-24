@@ -2889,3 +2889,57 @@ func TestAccountPlanDetectionInStatusMapAndUI(t *testing.T) {
 		t.Fatalf("expected /ui to include accountPlanBadgeInfo, code=%d", rec.Code)
 	}
 }
+
+func TestFabricatedPersianToolLimitClaimIsRetriedNotShown(t *testing.T) {
+	srv, acct := newTestHarness(false, false)
+	fake := "کوکی‌های حساب چهارم دریافت شد، اما به دلیل پایان سقف فراخوانی ابزار در همین نوبت، هنوز روی سرور وارد نشده است."
+	var calls int32
+	var secondPrompt string
+	client := &mockUpstream{
+		streamFn: func(ctx context.Context, prompt string, opts gemini.StreamOptions, onFrame func(update *gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+			n := atomic.AddInt32(&calls, 1)
+			if n == 1 {
+				_ = onFrame(&gemini.LineParseResult{
+					CID:    "c1",
+					RID:    "r1",
+					Frames: []gemini.Frame{makeFrame(fake, "", true, testModel.ModelID)},
+				})
+				return &gemini.StreamResponse{Status: 200, CID: "c1", RID: "r1"}, nil
+			}
+			secondPrompt = prompt
+			toolReply := `{"tool_calls":[{"name":"read","arguments":{"path":"/tmp/x"}}]}`
+			_ = onFrame(&gemini.LineParseResult{
+				CID:    "c2",
+				RID:    "r2",
+				Frames: []gemini.Frame{makeFrame(toolReply, "", true, testModel.ModelID)},
+			})
+			return &gemini.StreamResponse{Status: 200, CID: "c2", RID: "r2"}, nil
+		},
+	}
+	tools := []any{map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "read",
+			"description": "Read a file",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"path": map[string]any{"type": "string"}},
+				"required":   []any{"path"},
+			},
+		},
+	}}
+	rec := runChat(t, srv, acct, client, map[string]any{"tools": tools, "tool_choice": "auto"})
+	body := rec.Body.String()
+	if rec.Code != 200 || !strings.Contains(body, `"tool_calls"`) {
+		t.Fatalf("expected the retried turn to return a tool call, got %d: %s", rec.Code, body)
+	}
+	if strings.Contains(body, "سقف فراخوانی") {
+		t.Fatalf("expected the fabricated Persian tool-limit claim not to be streamed, got: %s", body)
+	}
+	if !strings.Contains(secondPrompt, "System correction") {
+		t.Fatalf("expected the retry to carry the correction note, got prompt: %.400s", secondPrompt)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("expected exactly 2 upstream attempts, got %d", got)
+	}
+}

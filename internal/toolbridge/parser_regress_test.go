@@ -491,6 +491,11 @@ func TestRefusalPatternNamesHaveCoverage(t *testing.T) {
 		"zero-after-noun-en":        "Tool calls remaining: 0.",
 		"calls-remaining-zero-en":   "search calls remaining: 0",
 		"zero-after-noun-id":        "Kuota tool: 0",
+		"my-tools-ran-out-en":       "My tools have ran out for this turn.",
+		"tool-call-limit-fa":        "به دلیل پایان سقف فراخوانی ابزار در این نوبت، هنوز اجرا نشده است.",
+		"tool-budget-exhausted-fa":  "متاسفانه محدودیت استفاده از ابزار به پایان رسیده است.",
+		"tools-exhausted-fa":        "ابزار من تموم شد و نمی‌تونم ادامه بدم.",
+		"none-remaining-fa":         "دیگر ابزاری برایم باقی نمانده است.",
 	}
 	names := RefusalPatternNames()
 	if len(names) == 0 {

@@ -394,3 +394,18 @@ func TestExtractAttachmentPartsSupportsPDFAudioVideoAndFiles(t *testing.T) {
 		t.Fatal("expected distinct file contents to produce distinct SessionCache hashes")
 	}
 }
+
+func TestFlattenMessagesStripsHistoricalFabricatedToolLimitClaim(t *testing.T) {
+	messages := []map[string]any{
+		{"role": "user", "content": "Continue reading files"},
+		{"role": "assistant", "content": "ابزار من تموم شد و دیگر سقف فراخوانی ابزار باقی نمانده است."},
+		{"role": "user", "content": "Try again"},
+	}
+	flattened, _, err := FlattenMessages(messages, nil, nil, FlattenOptions{})
+	if err != nil {
+		t.Fatalf("FlattenMessages failed: %v", err)
+	}
+	if strings.Contains(flattened, "ابزار من تموم شد") {
+		t.Fatalf("expected fabricated tool-limit claim to be stripped from assistant history, got:\n%s", flattened)
+	}
+}

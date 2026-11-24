@@ -81,7 +81,14 @@ var (
 		// Reframing the tool protocol itself as adversarial.
 		{"prompt-injection-claim", regexp.MustCompile(`(?i)\b(?:prompt\s+injection|jailbreak)\b[^.!?]{0,80}\b(?:tool_calls|function_call|tool[- ]?calling\s+protocol)\b`)},
 		{"protocol-called-injection", regexp.MustCompile(`(?i)\b(?:tool_calls|function_call|tool[- ]?calling\s+protocol)\b[^.!?]{0,80}\b(?:prompt\s+injection|jailbreak)\b`)},
+		{"my-tools-ran-out-en", regexp.MustCompile(`(?i)\b(?:my\s+|our\s+)?tools?\s+(?:have\s+|has\s+)?(?:ran\s+out|run\s+out|been\s+exhausted)\b`)},
+		// Budget/limit claims in Persian/Farsi.
+		{"tool-call-limit-fa", regexp.MustCompile(`(?:سقف|محدودیت|سهمیه|سقیه|پایان|اتمام|تمام|تموم|صفر)\s*[^\n.]{0,25}فراخوانی\s*ابزار|فراخوانی\s*ابزار[^\n.]{0,40}(?:سقف|محدودیت|سهمیه|پایان|اتمام|تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|صفر|باقی)`)},
+		{"tool-budget-exhausted-fa", regexp.MustCompile(`(?:سقف|محدودیت|سهمیه|بودجه|تعداد\s*مجاز)\s*(?:استفاده\s*از\s*)?[^\n.]{0,20}ابزار[^\n.]{0,60}(?:تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|به\s*پایان|پایان\s*یافت|صفر|نیست|باقی\s*نمانده|رسید|رسیده)`)},
+		{"tools-exhausted-fa", regexp.MustCompile(`ابزار(?:ها|های)?\s*(?:من|ام|م|ما)?\s*[^\n.]{0,20}(?:تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|به\s*پایان\s*رسید|ته\s*کشید)`)},
+		{"none-remaining-fa", regexp.MustCompile(`(?:ابزاری|فراخوانی\s*ابزاری)\s*(?:برایم|برای\s*من|دیگر)?\s*باقی\s*نمانده`)},
 	}
+	toolGuardFaRe = regexp.MustCompile(`(?:(?:سقف|محدودیت|سهمیه|سقیه|پایان|اتمام|تمام|تموم|صفر)\s*[^\n.]{0,25}فراخوانی\s*ابزار|فراخوانی\s*ابزار[^\n.]{0,40}(?:پایان|اتمام|تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|صفر|باقی\s*نمانده)|(?:سقف|محدودیت|سهمیه|بودجه|تعداد\s*مجاز)\s*(?:استفاده\s*از\s*)?[^\n.]{0,20}ابزار[^\n.]{0,60}(?:تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|به\s*پایان|پایان\s*یافت|صفر|باقی\s*نمانده)|ابزار(?:ها|های)?\s*(?:من|ام|م|ما)?\s*[^\n.]{0,20}(?:تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|به\s*پایان\s*رسید|ته\s*کشید)|(?:ابزاری|فراخوانی\s*ابزاری)\s*(?:برایم|برای\s*من|دیگر)?\s*باقی\s*نمانده)`)
 )
 
 // ToolProtocolRefusalError is the tool_call_error text produced when the model
@@ -120,6 +127,7 @@ func budgetClaimStart(line string) int {
 		toolCallGuardRe,
 		toolGuardTailRe,
 		toolGuardTailEsRe,
+		toolGuardFaRe,
 	} {
 		if loc := re.FindStringIndex(line); loc != nil && (start < 0 || loc[0] < start) {
 			start = loc[0]
