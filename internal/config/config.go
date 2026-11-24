@@ -72,6 +72,7 @@ type Config struct {
 	RetryBudget             time.Duration
 	ToolSchemaCompact       bool
 	ToolDescMaxChars        int
+	MaxTools                int
 	QuotaPreflight          string
 	LogRequests             bool
 	DumpRequestDir          string
@@ -358,6 +359,7 @@ func FromEnv() *Config {
 		RetryBudget:             time.Duration(lookupNonNegInt("BRIDGE_RETRY_BUDGET_MS", 150000)) * time.Millisecond,
 		ToolSchemaCompact:       lookupBool("BRIDGE_TOOL_SCHEMA_COMPACT", true),
 		ToolDescMaxChars:        lookupPositiveInt("BRIDGE_TOOL_DESC_MAX_CHARS", 400, 64),
+		MaxTools:                lookupNonNegInt("BRIDGE_MAX_TOOLS", 0),
 		QuotaPreflight:          quotaPreflight,
 		LogRequests:             lookupBool("BRIDGE_LOG_REQUESTS", false),
 		DumpRequestDir:          lookup("BRIDGE_DUMP_REQUEST"),

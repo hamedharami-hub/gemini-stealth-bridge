@@ -1905,11 +1905,23 @@ func (s *Server) prepareGeneration(
 		return nil, transport.NewUpstreamError("no accounts configured", 503, "auth_unavailable", nil, nil)
 	}
 
+	cfg := s.cfgSnapshot()
+	if cfg.MaxTools > 0 {
+		if toolsSlice, ok := toolsRaw.([]any); ok && len(toolsSlice) > cfg.MaxTools {
+			return nil, transport.NewUpstreamError(
+				fmt.Sprintf("Invalid value for 'tools': maximum number of items is %d.", cfg.MaxTools),
+				400,
+				"invalid_request_error",
+				nil,
+				nil,
+			)
+		}
+	}
+
 	if toolbridge.ShouldAugmentMediaTool(messages) {
 		toolsRaw = toolbridge.AugmentToolsWithMediaGenerator(toolsRaw, toolChoiceRaw)
 	}
 
-	cfg := s.cfgSnapshot()
 	var hasher *prompt.HistoryHasher
 	if cfg.SessionCache && len(messages) >= 3 {
 		hasher = prompt.NewHistoryHasher(messages, toolsRaw, toolChoiceRaw)

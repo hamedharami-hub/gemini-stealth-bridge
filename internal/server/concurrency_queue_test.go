@@ -492,3 +492,78 @@ func TestErrorReplyFailoverSwitchesToHealthyAccountWhenEnabled(t *testing.T) {
 		t.Fatalf("expected X-GSB-Account=healthy after failover, got %q", gotAcct)
 	}
 }
+
+func TestMaxToolsRejectsOverflowWithOpenAICompatible400(t *testing.T) {
+	cfg := config.Load()
+	cfg.HomeDir = t.TempDir()
+	cfg.DispatchPaceInterval = 0
+	cfg.APIKey = "public"
+	cfg.AccountTokens = nil
+	cfg.MaxTools = 48
+	srv := New(cfg)
+	t.Cleanup(srv.FlushSessionCacheNow)
+
+	var upstreamCalls atomic.Int32
+	client := &mockUpstream{
+		streamFn: func(ctx context.Context, _ string, _ gemini.StreamOptions, onFrame func(*gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+			upstreamCalls.Add(1)
+			_ = onFrame(&gemini.LineParseResult{
+				CID: "c1", RID: "r1", AnsweredModelID: testModel.ModelID,
+				Frames: []gemini.Frame{makeFrame("ok", "", true, testModel.ModelID)},
+			})
+			return &gemini.StreamResponse{Status: 200, CID: "c1", RID: "r1"}, nil
+		},
+	}
+	a1 := &AccountState{ID: "a1", Email: "a1@example.com", Models: []gemini.ModelInfo{testModel}, Capacity: 2, ModelsAt: time.Now(), Client: client}
+	srv.SetAccounts([]*AccountState{a1})
+
+	makeTools := func(n int) []any {
+		out := make([]any, 0, n)
+		for i := range n {
+			out = append(out, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "tool_" + string(rune('a'+(i%26))) + "_" + string(rune('0'+(i/26))),
+					"description": "test tool",
+					"parameters":  map[string]any{"type": "object", "properties": map[string]any{}},
+				},
+			})
+		}
+		return out
+	}
+
+	// 1. 49 tools (> 48) must fail fast with HTTP 400 matching OpenMausBot's toolCountLimitFromError regex and 0 upstream calls.
+	overBody, _ := json.Marshal(map[string]any{
+		"model":    testModel.ModelName,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"tools":    makeTools(49),
+		"stream":   true,
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(overBody))
+	req1.Header.Set("Content-Type", "application/json")
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusBadRequest || !strings.Contains(rec1.Body.String(), "Invalid value for 'tools': maximum number of items is 48.") {
+		t.Fatalf("expected 400 max-tools error, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("expected 0 upstream calls on MaxTools rejection, got %d", upstreamCalls.Load())
+	}
+
+	// 2. 48 tools (== 48) must pass through cleanly.
+	okBody, _ := json.Marshal(map[string]any{
+		"model":    testModel.ModelName,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"tools":    makeTools(48),
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(okBody))
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 for 48 tools, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("expected 1 upstream call, got %d", upstreamCalls.Load())
+	}
+}
