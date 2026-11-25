@@ -614,6 +614,11 @@ func (ac *AccountClient) streamGenerateLocked(
 		var ue *transport.UpstreamError
 		errors.As(err, &ue)
 		if frameWatch.Expired() && ctx.Err() == nil && ue != nil && ue.Code == "client_cancelled" {
+			// Reset idle HTTP/2 sockets on genuine server-side frame stalls so the
+			// next turn on this account does not reuse a stuck connection.
+			if sc != nil {
+				sc.CloseIdleConnections()
+			}
 			if !sawCandidate {
 				return nil, noFrameStallError(firstFrameTimeout, ue.Headers)
 			}
@@ -659,6 +664,9 @@ func (ac *AccountClient) streamGenerateLocked(
 		// Preserve a valid frame delivered at the deadline, including one in
 		// the final chunk. A caller cancellation must not become a stall.
 		if !sawCandidate && frameWatch.Expired() && ctx.Err() == nil {
+			if sc != nil {
+				sc.CloseIdleConnections()
+			}
 			return nil, noFrameStallError(firstFrameTimeout, res.Headers)
 		}
 		frameWatch.Disarm()
