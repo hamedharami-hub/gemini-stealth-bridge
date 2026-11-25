@@ -1450,19 +1450,43 @@ func (t *requestStallTracker) rollbackAll(s *Server) {
 
 // noFrameTimeoutForAttempt returns the first-frame watchdog deadline for an
 // attempt. An explicit BRIDGE_NO_FRAME_TIMEOUT_MS always wins verbatim; under
-// the default 75s ceiling, low-effort calls use a shorter deadline so stalled
-// fast turns fail over sooner without clipping medium/high thinking turns.
+// the default ceiling, deadlines scale by thinking effort and model family so
+// stalled low/medium turns fail over promptly without clipping deep high-effort
+// thinking turns or large prompts.
 func noFrameTimeoutForAttempt(cfg config.Config, model gemini.ModelInfo, effort string) time.Duration {
 	if cfg.NoFrameTimeout <= 0 {
 		return 0
 	}
-	if cfg.NoFrameTimeoutExplicit || effort != "low" {
+	if cfg.NoFrameTimeoutExplicit {
 		return cfg.NoFrameTimeout
 	}
 	name := strings.ToLower(model.ModelName + " " + model.ModelID)
-	capDur := 45 * time.Second
-	if strings.Contains(name, "hydrogen") || strings.Contains(name, "flash") || strings.Contains(name, "lite") || strings.Contains(name, "adapts") || strings.Contains(name, "auto") {
-		capDur = 30 * time.Second
+	fastModel := strings.Contains(name, "hydrogen") ||
+		strings.Contains(name, "carbon") ||
+		strings.Contains(name, "flash") ||
+		strings.Contains(name, "lite") ||
+		strings.Contains(name, "adapts") ||
+		strings.Contains(name, "auto")
+	var capDur time.Duration
+	switch effort {
+	case "low":
+		if fastModel {
+			capDur = 30 * time.Second
+		} else {
+			capDur = 45 * time.Second
+		}
+	case "medium":
+		if fastModel {
+			capDur = 60 * time.Second
+		} else {
+			capDur = 75 * time.Second
+		}
+	default: // "high" or unspecified deep thinking
+		if fastModel {
+			capDur = 95 * time.Second
+		} else {
+			capDur = 120 * time.Second
+		}
 	}
 	if cfg.NoFrameTimeout > capDur {
 		return capDur

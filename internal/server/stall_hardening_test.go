@@ -287,28 +287,41 @@ func TestNoFrameTimeoutForAttemptTiering(t *testing.T) {
 	smallCfg := config.Config{NoFrameTimeout: 50 * time.Millisecond, NoFrameTimeoutExplicit: false}
 
 	hydrogen := gemini.ModelInfo{ModelID: "56fdd199312815e2", ModelName: "gemini-4-hydrogen"}
+	carbon := gemini.ModelInfo{ModelID: "95a4c0abcba24364", ModelName: "gemini-4-carbon"}
 	neon := gemini.ModelInfo{ModelID: "e6fa609c3fa255c0", ModelName: "gemini-4-neon"}
 
 	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "low"); got != 30*time.Second {
 		t.Fatalf("hydrogen low expected 30s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "high"); got != 180*time.Second {
-		t.Fatalf("hydrogen high expected 180s, got %v", got)
+	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "medium"); got != 60*time.Second {
+		t.Fatalf("hydrogen medium expected 60s, got %v", got)
+	}
+	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "high"); got != 95*time.Second {
+		t.Fatalf("hydrogen high expected 95s, got %v", got)
+	}
+	if got := noFrameTimeoutForAttempt(defaultCfg, carbon, "medium"); got != 60*time.Second {
+		t.Fatalf("carbon medium expected 60s, got %v", got)
 	}
 	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "low"); got != 45*time.Second {
 		t.Fatalf("neon low expected 45s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "medium"); got != 180*time.Second {
-		t.Fatalf("neon medium expected 180s, got %v", got)
+	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "medium"); got != 75*time.Second {
+		t.Fatalf("neon medium expected 75s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "high"); got != 180*time.Second {
-		t.Fatalf("neon high expected 180s, got %v", got)
+	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "high"); got != 120*time.Second {
+		t.Fatalf("neon high expected 120s, got %v", got)
 	}
 	if got := noFrameTimeoutForAttempt(explicitCfg, hydrogen, "low"); got != 180*time.Second {
 		t.Fatalf("explicit BRIDGE_NO_FRAME_TIMEOUT_MS must be respected verbatim, got %v", got)
 	}
+	if got := noFrameTimeoutForAttempt(explicitCfg, neon, "high"); got != 180*time.Second {
+		t.Fatalf("explicit BRIDGE_NO_FRAME_TIMEOUT_MS high must be respected verbatim, got %v", got)
+	}
 	if got := noFrameTimeoutForAttempt(smallCfg, hydrogen, "low"); got != 50*time.Millisecond {
 		t.Fatalf("small timeout must not be inflated, got %v", got)
+	}
+	if got := noFrameTimeoutForAttempt(smallCfg, neon, "high"); got != 50*time.Millisecond {
+		t.Fatalf("small timeout high must not be inflated, got %v", got)
 	}
 }
 
