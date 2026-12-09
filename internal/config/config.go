@@ -32,6 +32,7 @@ type Config struct {
 	AccountTokens           map[string]string
 	GroupTokens             map[string]string
 	IncludeGrounding        bool
+	DisableMCPWebSearch     bool
 	SearchTimeout           time.Duration
 	Temporary               bool
 	RejectDowngrade         bool
@@ -318,6 +319,7 @@ func FromEnv() *Config {
 		AccountTokens:           tokens,
 		GroupTokens:             groupTokens,
 		IncludeGrounding:        lookupBool("BRIDGE_INCLUDE_GROUNDING", true),
+		DisableMCPWebSearch:     lookupBool("BRIDGE_DISABLE_MCP_WEB_SEARCH", false),
 		SearchTimeout:           time.Duration(lookupPositiveInt("BRIDGE_SEARCH_TIMEOUT_MS", 180000, 10000)) * time.Millisecond,
 		Temporary:               lookupBool("BRIDGE_TEMPORARY", false),
 		RejectDowngrade:         lookupBool("BRIDGE_REJECT_DOWNGRADE", true),

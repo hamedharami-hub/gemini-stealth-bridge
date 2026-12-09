@@ -191,6 +191,9 @@ func (s *Server) dispatchMCP(ctx context.Context, scope AuthScope, req *mcpReque
 		return ok(map[string]any{})
 
 	case "tools/list":
+		if s.cfgSnapshot().DisableMCPWebSearch {
+			return ok(map[string]any{"tools": []any{}})
+		}
 		return ok(map[string]any{"tools": []any{mcpWebSearchToolDef()}})
 
 	case "tools/call":
@@ -214,6 +217,9 @@ func (s *Server) dispatchMCP(ctx context.Context, scope AuthScope, req *mcpReque
 		if query == "" {
 			return ok(mcpToolText("query is required"))
 		}
+		if s.cfgSnapshot().DisableMCPWebSearch && !isYouTubeExtensionQuery(query) {
+			return ok(mcpToolText("gsb MCP web_search is disabled (BRIDGE_DISABLE_MCP_WEB_SEARCH=1); use SearXNG or omb-search instead"))
+		}
 		timeout := s.mcpSearchTimeout(p.Arguments.TimeoutSeconds)
 		text, err := s.mcpWebSearch(ctx, scope, query, strings.TrimSpace(p.Arguments.Model), timeout)
 		if err != nil {
@@ -233,6 +239,10 @@ func mcpToolText(msg string) map[string]any {
 		"content": []any{map[string]any{"type": "text", "text": msg}},
 		"isError": true,
 	}
+}
+
+func isYouTubeExtensionQuery(query string) bool {
+	return strings.HasPrefix(strings.TrimSpace(query), "@YouTube ")
 }
 
 // mcpSearchTimeout resolves the per-call search deadline.

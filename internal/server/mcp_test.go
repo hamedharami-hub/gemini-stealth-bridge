@@ -425,3 +425,81 @@ func TestMCPUnknownMethodReturnsMethodNotFound(t *testing.T) {
 		t.Fatalf("expected -32601 method not found, got %+v", resp.Error)
 	}
 }
+
+func TestMCPDisableWebSearchAllowsYouTube(t *testing.T) {
+	srv := mcpTestServer(t, mcpSearchUpstream("youtube transcript ok", nil, nil))
+	cfg := srv.cfgSnapshot()
+	cfg.DisableMCPWebSearch = true
+	srv.SetCfg(cfg)
+
+	// 1. tools/list returns empty list when disabled so MCP clients hide web_search.
+	listRec := postMCP(t, srv, "/mcp", "audit", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      10,
+		"method":  "tools/list",
+	})
+	if listRec.Code != 200 {
+		t.Fatalf("expected 200 on tools/list, got %d: %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Result struct {
+			Tools []any `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	if len(listResp.Result.Tools) != 0 {
+		t.Fatalf("expected 0 tools when DisableMCPWebSearch=true, got %d", len(listResp.Result.Tools))
+	}
+
+	// 2. General web_search call is rejected immediately with isError=true.
+	callRec := postMCP(t, srv, "/mcp", "audit", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      11,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "web_search",
+			"arguments": map[string]any{"query": "latest news today"},
+		},
+	})
+	var callResp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(callRec.Body.Bytes(), &callResp); err != nil {
+		t.Fatalf("decode tools/call: %v", err)
+	}
+	if !callResp.Result.IsError || len(callResp.Result.Content) == 0 || !strings.Contains(callResp.Result.Content[0].Text, "disabled") {
+		t.Fatalf("expected disabled tool error, got %+v", callResp.Result)
+	}
+
+	// 3. @YouTube extension queries (used by gsb-video-mcp) remain allowed.
+	ytRec := postMCP(t, srv, "/mcp", "audit", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      12,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "web_search",
+			"arguments": map[string]any{"query": "@YouTube https://youtu.be/abc123\nWatch this video"},
+		},
+	})
+	var ytResp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(ytRec.Body.Bytes(), &ytResp); err != nil {
+		t.Fatalf("decode youtube tools/call: %v", err)
+	}
+	if ytResp.Result.IsError || len(ytResp.Result.Content) == 0 || !strings.Contains(ytResp.Result.Content[0].Text, "youtube transcript ok") {
+		t.Fatalf("expected @YouTube call to succeed, got %+v", ytResp.Result)
+	}
+}
