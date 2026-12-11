@@ -162,6 +162,9 @@ type Server struct {
 	titledMu sync.Mutex
 	titledAt map[string]time.Time
 
+	alertMu    sync.Mutex
+	alertState map[string]accountAlertSnapshot
+
 	// rotateMu guards the sticky rotation cursor used by the "rotate" strategy.
 	rotateMu     sync.Mutex
 	rotateCursor string
@@ -775,14 +778,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && (p == "/health" || p == "/"):
 		accts := s.Accounts()
 		models := len(s.allModels())
+		summary := s.healthAccountSummary(accts, s.now())
 		sendJSON(w, 200, map[string]any{
-			"status":    "ok",
-			"service":   "gemini-stealth-bridge",
-			"transport": "stealth-utls-h2",
-			"profile":   cfg.ImpersonateProfile,
-			"accounts":  len(accts),
-			"models":    models,
-			"upstream":  "gemini.google.com",
+			"status":           "ok",
+			"service":          "gemini-stealth-bridge",
+			"transport":        "stealth-utls-h2",
+			"profile":          cfg.ImpersonateProfile,
+			"accounts":         len(accts),
+			"healthyAccounts":  summary.Healthy,
+			"plans":            map[string]int{"ultra": summary.Ultra, "pro": summary.Pro, "free": summary.Free},
+			"degradedAccounts": summary.Degraded,
+			"models":           models,
+			"upstream":         "gemini.google.com",
 		}, nil)
 		return
 

@@ -411,6 +411,8 @@ func (s *Server) RefreshAccount(ctx context.Context, a *AccountState, force bool
 		var ue *transport.UpstreamError
 		if errors.As(err, &ue) && ue != nil && ue.Code == "account_banned" {
 			s.markAccountQuarantined(a, err.Error())
+		} else {
+			s.observeAccountHealth(a)
 		}
 		return a
 	}
@@ -441,6 +443,7 @@ func (s *Server) RefreshAccount(ctx context.Context, a *AccountState, force bool
 	if len(quota) > 0 {
 		s.mergeAccountQuota(a, quota)
 	}
+	s.observeAccountHealth(a)
 	return a
 }
 
@@ -536,6 +539,7 @@ func (s *Server) markAccountQuarantined(a *AccountState, reason string) {
 		ac.SetQuarantined(true, reason)
 	}
 	log.Printf("[quarantine] account=%s quarantined reason=%q", a.ID, reason)
+	s.observeAccountHealth(a)
 }
 
 func (s *Server) checkAccountRateLimit(a *AccountState) error {
@@ -1404,6 +1408,9 @@ func (s *Server) markAccountFailureSnapshot(a *AccountState, msg string) account
 		a.NextModelRefAt = due
 	}
 	a.mu.Unlock()
+	if looksLikeAuthFailure(msg) || looksLikeAccountBan(msg) {
+		s.observeAccountHealth(a)
+	}
 	return snap
 }
 
