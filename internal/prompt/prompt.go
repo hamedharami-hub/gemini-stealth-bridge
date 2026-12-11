@@ -1505,9 +1505,10 @@ func BuildUsageWithCache(logicalPrompt, uploadedPrompt, completionText, reasonin
 // once in O(N) so prefix hashes for any (accountID, modelID, split) can be computed
 // in O(1) without repeated JSON marshaling or base64 image decoding.
 type HistoryHasher struct {
-	joinedMsgs []byte
-	endOffsets []int
-	footer     []byte
+	joinedMsgs    []byte
+	endOffsets    []int
+	footer        []byte
+	footerNoTools []byte
 }
 
 // NewHistoryHasher constructs a reusable O(N) prefix hasher for a conversation history.
@@ -1536,9 +1537,10 @@ func NewHistoryHasher(messages []map[string]any, tools any, toolChoice any) *His
 	footer.WriteByte(']')
 
 	return &HistoryHasher{
-		joinedMsgs: joined.Bytes(),
-		endOffsets: endOffsets,
-		footer:     footer.Bytes(),
+		joinedMsgs:    joined.Bytes(),
+		endOffsets:    endOffsets,
+		footer:        footer.Bytes(),
+		footerNoTools: []byte("]]"),
 	}
 }
 
@@ -1572,6 +1574,65 @@ func (h *HistoryHasher) HashPrefix(accountID, modelID string, split int) string 
 	hasher.Write(h.footer)
 	var sum [sha256.Size]byte
 	return hex.EncodeToString(hasher.Sum(sum[:0]))
+}
+
+// HashPrefixNoTools is HashPrefix without the tool definitions in the footer,
+// so a conversation still matches when dynamic client tools change between turns.
+func (h *HistoryHasher) HashPrefixNoTools(accountID, modelID string, split int) string {
+	if h == nil {
+		return ""
+	}
+	if split < 0 {
+		split = 0
+	} else if split >= len(h.endOffsets) {
+		split = len(h.endOffsets) - 1
+	}
+	ab, _ := json.Marshal(accountID)
+	mb, _ := json.Marshal(modelID)
+	hasher := sha256.New()
+	hasher.Write([]byte{'['})
+	hasher.Write(ab)
+	hasher.Write([]byte{','})
+	hasher.Write(mb)
+	hasher.Write([]byte{',', '['})
+	hasher.Write(h.joinedMsgs[:h.endOffsets[split]])
+	hasher.Write(h.footerNoTools)
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(hasher.Sum(sum[:0]))
+}
+
+// HashWithAppendedNoTools is HashWithAppended without tool definitions in the footer.
+func (h *HistoryHasher) HashWithAppendedNoTools(accountID, modelID string, extra ...map[string]any) string {
+	if h == nil {
+		return ""
+	}
+	ab, _ := json.Marshal(accountID)
+	mb, _ := json.Marshal(modelID)
+	hasher := sha256.New()
+	hasher.Write([]byte{'['})
+	hasher.Write(ab)
+	hasher.Write([]byte{','})
+	hasher.Write(mb)
+	hasher.Write([]byte{',', '['})
+	hasher.Write(h.joinedMsgs)
+	wroteAny := len(h.joinedMsgs) > 0
+	for _, m := range extra {
+		if wroteAny {
+			hasher.Write([]byte{','})
+		}
+		entryBytes, _ := json.Marshal(normalizeMessageForHash(m))
+		hasher.Write(entryBytes)
+		wroteAny = true
+	}
+	hasher.Write(h.footerNoTools)
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(hasher.Sum(sum[:0]))
+}
+
+// HashHistoryIgnoringTools hashes a full history without folding in the tool
+// definitions, matching HashPrefixNoTools.
+func HashHistoryIgnoringTools(accountID, modelID string, messages []map[string]any) string {
+	return NewHistoryHasher(messages, nil, nil).HashPrefixNoTools(accountID, modelID, len(messages))
 }
 
 // HashWithAppended returns the SHA-256 hex digest for messages + extra on
@@ -1644,7 +1705,13 @@ func normalizeMessageForHash(m map[string]any) any {
 		text = strings.Join(parts, "\n")
 	}
 
-	if role == "user" || role == "system" || role == "custom" {
+	// System and developer messages carry instructions that agent harnesses
+	// frequently refresh per turn (clock, cwd, memory counts, step counters).
+	// Key on the role with a fixed placeholder so volatile system text does not
+	// break SessionCache continuation while preserving the message split index.
+	if role == "system" {
+		text = "\x00system\x00"
+	} else if role == "user" || role == "custom" {
 		trimmedText := strings.TrimSpace(text)
 		if strings.HasPrefix(trimmedText, "[PI PLAN CURRENT MODE]") {
 			text = "[PI PLAN CURRENT MODE]"

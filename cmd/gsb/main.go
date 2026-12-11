@@ -421,7 +421,7 @@ func runInteractiveLogin(cfg config.Config, acctName, explicitDB string) error {
 		if bin := cookies.FindBrowserBinary(browser); bin != "" && (runtime.GOOS != "linux" || os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "") {
 			fmt.Printf("Launching isolated %s login window for %s (prevents cookie rotation conflicts with your main browser)...\n", filepath.Base(bin), acctName)
 			fmt.Println("Sign in to Google Gemini in the popup window. It will close automatically as soon as sign-in completes.")
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), loginWindowTimeout())
 			res, err := cookies.RunIsolatedBrowserLogin(ctx, bin)
 			cancel()
 			if err == nil && res != nil && res.CookieHeader != "" {
@@ -1002,4 +1002,15 @@ func isChromiumFamilyDB(dbPath string) bool {
 		}
 	}
 	return false
+}
+
+// loginWindowTimeout bounds how long the isolated sign-in window waits for the
+// user to authenticate. BRIDGE_LOGIN_TIMEOUT_MIN overrides the 5m default.
+func loginWindowTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("BRIDGE_LOGIN_TIMEOUT_MIN")); raw != "" {
+		if mins, err := strconv.Atoi(raw); err == nil && mins > 0 {
+			return time.Duration(mins) * time.Minute
+		}
+	}
+	return 5 * time.Minute
 }

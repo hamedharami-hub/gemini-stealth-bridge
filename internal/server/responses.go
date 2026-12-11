@@ -1278,10 +1278,33 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 					}
 					// Switching accounts is a pool-only operation and can only happen
 					// before any response bytes commit the current attempt.
+					switched := false
 					if scope.AccountID == "" {
 						if nextAcct, nextModel := s.pickFallbackAccountOrQueue(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
+							opts.Metadata = nil
+							opts.Files = nil
+							curPrompt = fullPrompt
+							attachmentParts = fullAttachmentParts
+							switched = true
+							continue
+						}
+					}
+					if !switched && errCode == "model_substitution" && cfg.SubstitutionRetryDelay > 0 &&
+						attempt+1 < maxAttempts && upstreamCalls < maxUpstream && ctx.Err() == nil && !responseCommitted() {
+						wait := cfg.SubstitutionRetryDelay
+						if !retryDeadline.IsZero() && time.Now().Add(wait).After(retryDeadline) {
+							wait = 0
+						}
+						lastRetryReason = "model_substitution_retry"
+						if wait > 0 {
+							select {
+							case <-time.After(wait):
+							case <-ctx.Done():
+							}
+						}
+						if ctx.Err() == nil {
 							opts.Metadata = nil
 							opts.Files = nil
 							curPrompt = fullPrompt
@@ -1540,6 +1563,14 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 				"gen_window_ms":      pt.GenWindowMs,
 				"frame_count":        pt.FrameCount,
 			})
+			if errCode == "model_substitution" {
+				s.recordModelExhausted(account, model.ModelName)
+			}
+			if cacheKey == "" && lastCID != "" && discardableFailure(errCode) {
+				if ac, ok := s.clientFor(account).(*gemini.AccountClient); ok && ac != nil {
+					ac.DeleteConversationAsync(lastCID)
+				}
+			}
 			if ctx.Err() == nil {
 				if sent {
 					emitSSE("error", map[string]any{"code": errCode, "message": runCheck.Error(), "param": nil})

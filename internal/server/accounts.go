@@ -1149,18 +1149,34 @@ func (s *Server) hasSessionCacheHit(a *AccountState, modelName string, hasher *p
 			return true
 		}
 	}
+	for split := hasher.Len() - 1; split >= 2; split-- {
+		if len(s.peekSessionCache(hasher.HashPrefixNoTools(a.ID, modelName, split))) > 0 {
+			return true
+		}
+	}
 	return false
 }
 
 // consumeSessionCacheForGeneration scans without telemetry, then consumes only
-// the newest matching prefix. This prevents one request from counting a miss for
-// every older prefix it probes and promotes only the continuation actually used.
+// the newest matching prefix. Exact tool-bound keys win first; if the client's
+// tool set changed between turns, the dialogue-only fallback preserves the thread.
 func (s *Server) consumeSessionCacheForGeneration(accountID, modelName string, hasher *prompt.HistoryHasher) (string, []any, int) {
 	if !s.cfgSnapshot().SessionCache || accountID == "" || modelName == "" || hasher == nil || hasher.Len() < 3 {
 		return "", nil, 0
 	}
 	for split := hasher.Len() - 1; split >= 2; split-- {
 		key := hasher.HashPrefix(accountID, modelName, split)
+		if len(s.peekSessionCache(key)) == 0 {
+			continue
+		}
+		meta, ok := s.takeSessionCache(key)
+		if !ok {
+			return "", nil, 0
+		}
+		return key, meta, split
+	}
+	for split := hasher.Len() - 1; split >= 2; split-- {
+		key := hasher.HashPrefixNoTools(accountID, modelName, split)
 		if len(s.peekSessionCache(key)) == 0 {
 			continue
 		}
@@ -2204,8 +2220,10 @@ func (s *Server) prepareGeneration(
 	if (effortVal == nil || effortVal == "") && inlineThink != "" {
 		effortVal = inlineThink
 	}
-	if !hasTools && (effortVal == nil || effortVal == "") && isLightweightTitleRequest(messages) {
-		effortVal = "low"
+	if isLightweightTitleRequest(messages) {
+		if effortVal == nil || effortVal == "" {
+			effortVal = "low"
+		}
 		tempReq = true
 	}
 	thinkLvl := gemini.ThinkingLevelForModel(effortVal, *model, strconv.Itoa(cfg.DefaultThinking))
@@ -2233,6 +2251,9 @@ func (s *Server) prepareGeneration(
 	cacheSplit := 0
 	if cfg.SessionCache && !opts.Temporary && hasher != nil {
 		selectedKey, cachedMeta, split := s.consumeSessionCacheForGeneration(account.ID, mid, hasher)
+		if cfg.DebugSession {
+			s.logSessionDebug(account.ID, mid, messages, toolsRaw, toolChoiceRaw, hasher, selectedKey != "", split)
+		}
 		if len(cachedMeta) > 0 {
 			opts.Metadata = cachedMeta
 			cacheKey = selectedKey
@@ -2285,7 +2306,9 @@ func (s *Server) prepareGeneration(
 	}, nil
 }
 
-var lightweightTitleRe = regexp.MustCompile(`(?i)\b(?:generate\s+a\s+(?:concise|short|brief)[,\s]+(?:single[- ]line\s+)?(?:task\s+|session\s+|chat\s+|conversation\s+)?title|write\s+a\s+(?:concise|short|brief)\s+(?:3[-–]6\s+word\s+)?title\s+for\s+this|summarize\s+this\s+(?:conversation|message|chat)\s+(?:in|into)\s+a\s+short\s+title)\b`)
+var lightweightTitleRe = regexp.MustCompile(`(?i)(?:\b(?:generate\s+a\s+(?:concise|short|brief)[,\s]+(?:single[- ]line\s+)?(?:task\s+|session\s+|chat\s+|conversation\s+)?title|write\s+a\s+(?:concise|short|brief)\s+(?:3[-–]6\s+word\s+)?title\s+for\s+this|summarize\s+this\s+(?:conversation|message|chat)\s+(?:in|into)\s+a\s+short\s+title)\b|you\s+name\s+conversations\b|reply\s+with\s+(?:only\s+)?(?:a|the)\s+title\b|name\s+the\s+conversation\b)`)
+
+const titleRequestMaxChars = 20000
 
 func isLightweightTitleRequest(messages []map[string]any) bool {
 	if len(messages) == 0 || len(messages) > 4 {
@@ -2295,7 +2318,7 @@ func isLightweightTitleRequest(messages []map[string]any) bool {
 		if m == nil {
 			continue
 		}
-		if s, ok := m["content"].(string); ok && len(s) <= 2000 && lightweightTitleRe.MatchString(s) {
+		if s, ok := m["content"].(string); ok && len(s) <= titleRequestMaxChars && lightweightTitleRe.MatchString(s) {
 			return true
 		}
 	}

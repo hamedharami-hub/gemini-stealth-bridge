@@ -332,16 +332,22 @@ func (s *Server) saveSessionContinuationWithHasher(
 			"content": content,
 		}
 	}
-	var nextKey string
+	var nextKey, nextKeyNoTools string
 	if hasher != nil && hasher.Len() == len(messages) {
 		nextKey = hasher.HashWithAppended(accountID, modelID, replyMsg)
+		nextKeyNoTools = hasher.HashWithAppendedNoTools(accountID, modelID, replyMsg)
 	} else {
 		nextHistory := make([]map[string]any, 0, len(messages)+1)
 		nextHistory = append(nextHistory, messages...)
 		nextHistory = append(nextHistory, replyMsg)
 		nextKey = prompt.HashHistoryWithTools(accountID, modelID, nextHistory, toolsRaw, toolChoiceRaw)
+		nextKeyNoTools = prompt.HashHistoryIgnoringTools(accountID, modelID, nextHistory)
 	}
-	s.putSessionCache(nextKey, gemini.BuildContinuationMetadata(cid, rid, rcid, contextToken))
+	meta := gemini.BuildContinuationMetadata(cid, rid, rcid, contextToken)
+	s.putSessionCache(nextKey, meta)
+	if nextKeyNoTools != "" && nextKeyNoTools != nextKey {
+		s.putSessionCache(nextKeyNoTools, meta)
+	}
 }
 
 type inflightUpload struct {

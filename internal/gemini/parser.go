@@ -128,6 +128,16 @@ var (
 		"متاسفم، در این باره نمی توانم کمکی کنم.",
 	}
 	geminiErrorReplyAnywhere = []string{
+		"something went wrong. please try again later",
+		"something went wrong, please try again later",
+		"something went wrong. please try again",
+		"something went wrong, please try again",
+		"something went wrong on my end",
+		"an error occurred. please try again",
+		"an error occurred, please try again",
+		"i encountered an error. please try again",
+		"i'm sorry, something went wrong",
+		"i am sorry, something went wrong",
 		"i encountered an error doing what you asked",
 		"i encountered an error while doing what you asked",
 		"i ran into an error while doing what you asked",

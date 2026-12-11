@@ -37,6 +37,8 @@ type Config struct {
 	SearchTimeout           time.Duration
 	Temporary               bool
 	RejectDowngrade         bool
+	DebugSession            bool
+	SubstitutionRetryDelay  time.Duration
 	LiveThoughts            bool
 	SessionCache            bool
 	KeepToolPreamble        bool
@@ -294,6 +296,10 @@ func FromEnv() *Config {
 
 	maxAttempts := lookupClampInt("BRIDGE_MAX_ATTEMPTS", 3, 1, 10)
 	maxUpstream := lookupClampInt("BRIDGE_MAX_UPSTREAM_ATTEMPTS", 3, 1, 10)
+	subRetryMs := lookupNonNegInt("BRIDGE_SUBSTITUTION_RETRY_MS", 2000)
+	if subRetryMs > 30000 {
+		subRetryMs = 30000
+	}
 
 	quietHours := lookup("BRIDGE_QUIET_HOURS")
 	if quietHours != "" && !isValidQuietHours(quietHours) {
@@ -325,6 +331,8 @@ func FromEnv() *Config {
 		SearchTimeout:           time.Duration(lookupPositiveInt("BRIDGE_SEARCH_TIMEOUT_MS", 180000, 10000)) * time.Millisecond,
 		Temporary:               lookupBool("BRIDGE_TEMPORARY", false),
 		RejectDowngrade:         lookupBool("BRIDGE_REJECT_DOWNGRADE", true),
+		DebugSession:            lookupBool("BRIDGE_DEBUG_SESSION", false),
+		SubstitutionRetryDelay:  time.Duration(subRetryMs) * time.Millisecond,
 		RejectLabelMismatch:     lookupBool("BRIDGE_REJECT_LABEL_MISMATCH", false),
 		LiveThoughts:            lookupBool("BRIDGE_LIVE_THOUGHTS", true),
 		SessionCache:            lookupBool("BRIDGE_SESSION_CACHE", true),

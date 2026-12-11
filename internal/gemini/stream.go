@@ -1101,3 +1101,12 @@ func noFrameStallError(timeout time.Duration, headers map[string]string) error {
 		nil,
 	)
 }
+
+// DeleteConversationAsync removes an upstream conversation without blocking the
+// caller. Used when a new request fails after upstream already created a chat.
+func (ac *AccountClient) DeleteConversationAsync(cid string) {
+	if strings.TrimSpace(cid) == "" {
+		return
+	}
+	go ac.deleteConversationAsync(cid)
+}
