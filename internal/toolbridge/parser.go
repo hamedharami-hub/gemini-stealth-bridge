@@ -1346,7 +1346,7 @@ func ExtractPreToolPreamble(text string) string {
 	return before
 }
 func SafeStreamablePrefix(text string) string {
-	if len(text) <= 320 {
+	if len(text) <= 200 {
 		return ""
 	}
 	trimmed := strings.TrimLeft(text, " \t\r\n")
@@ -1356,7 +1356,7 @@ func SafeStreamablePrefix(text string) string {
 	if hasPotentialToolMarker(text) || IsToolProtocolRefusal(text) {
 		return ""
 	}
-	safeEnd := len(text) - 140
+	safeEnd := len(text) - 96
 	if idx := strings.Index(text, "[["); idx >= 0 && idx < safeEnd {
 		safeEnd = idx
 	}

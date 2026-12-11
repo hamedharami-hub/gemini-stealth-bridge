@@ -159,6 +159,9 @@ type Server struct {
 	modelsRefreshing  atomic.Bool
 	clientFactory     func(a *AccountState) UpstreamClient
 
+	titledMu sync.Mutex
+	titledAt map[string]time.Time
+
 	// rotateMu guards the sticky rotation cursor used by the "rotate" strategy.
 	rotateMu     sync.Mutex
 	rotateCursor string
@@ -199,6 +202,7 @@ func New(cfg config.Config) *Server {
 		ClientConfig: transport.ClientConfig{
 			ProfileName:      cfg.ImpersonateProfile,
 			ProxyURL:         cfg.ProxyURL,
+			MediaPlainFetch:  cfg.MediaPlainFetch,
 			UserAgent:        cfg.UserAgent,
 			SecCHUA:          cfg.SecCHUA,
 			SecCHUAPlatform:  cfg.SecCHUAPlatform,

@@ -36,6 +36,7 @@ type Config struct {
 	ModelToolFlag           bool
 	SearchTimeout           time.Duration
 	Temporary               bool
+	AutoTitle               bool
 	RejectDowngrade         bool
 	DebugSession            bool
 	SubstitutionRetryDelay  time.Duration
@@ -60,6 +61,7 @@ type Config struct {
 	DispatchPaceInterval    time.Duration
 	ErrorReplyFailover      bool
 	ProxyURL                string
+	MediaPlainFetch         bool
 	ImpersonateProfile      string
 	DefaultThinking         int
 	UserAgent               string
@@ -330,6 +332,7 @@ func FromEnv() *Config {
 		ModelToolFlag:           lookupBool("BRIDGE_MODEL_TOOL_FLAG", true),
 		SearchTimeout:           time.Duration(lookupPositiveInt("BRIDGE_SEARCH_TIMEOUT_MS", 180000, 10000)) * time.Millisecond,
 		Temporary:               lookupBool("BRIDGE_TEMPORARY", false),
+		AutoTitle:               lookupBool("BRIDGE_AUTO_TITLE", false),
 		RejectDowngrade:         lookupBool("BRIDGE_REJECT_DOWNGRADE", true),
 		DebugSession:            lookupBool("BRIDGE_DEBUG_SESSION", false),
 		SubstitutionRetryDelay:  time.Duration(subRetryMs) * time.Millisecond,
@@ -355,6 +358,7 @@ func FromEnv() *Config {
 		DispatchPaceInterval:    time.Duration(lookupNonNegInt("BRIDGE_DISPATCH_PACE_MS", 0)) * time.Millisecond,
 		ErrorReplyFailover:      lookupBool("BRIDGE_ERROR_REPLY_FAILOVER", false),
 		ProxyURL:                lookup("BRIDGE_PROXY_SERVER"),
+		MediaPlainFetch:         lookupBool("BRIDGE_MEDIA_PLAIN_FETCH", false),
 		ImpersonateProfile:      impersonate,
 		DefaultThinking:         defThink,
 		UserAgent:               ua,

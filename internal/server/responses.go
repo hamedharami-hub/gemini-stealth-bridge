@@ -1117,13 +1117,13 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 								if hit != "" {
 									limitFinish, limitedText = hit, visible
 								}
-								if len(visible) > 240 && gemini.GeminiErrorReply(clean) == "" {
+								if len(visible) > 200 && gemini.GeminiErrorReply(clean) == "" {
 									if tail, ok := remainingStreamTail(visible, sentText); ok && tail != "" {
 										emitTextDelta(tail)
 										sentText = visible
 									}
 								}
-							} else if !mediaToolUsed && len(clean) > 240 && !toolbridge.IsToolProtocolRefusal(clean) && gemini.GeminiErrorReply(clean) == "" {
+							} else if !mediaToolUsed && len(clean) > 200 && !toolbridge.IsToolProtocolRefusal(clean) && gemini.GeminiErrorReply(clean) == "" {
 								if safePrefix := toolbridge.SafeStreamablePrefix(clean); len(safePrefix) > len(sentText) {
 									if tail, ok := remainingStreamTail(safePrefix, sentText); ok && tail != "" {
 										emitTextDelta(tail)
@@ -1667,6 +1667,9 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 				cachedContent = nil
 			}
 			s.saveSessionContinuationWithHasher(account.ID, mid, messages, toolsRaw, toolChoiceRaw, hasher, cachedContent, oaCalls, lastCID, lastRID, candidateID, lastContextToken)
+			if cfg.AutoTitle {
+				s.maybeAutoTitle(account, lastCID, messages)
+			}
 		}
 
 		stopGrace()

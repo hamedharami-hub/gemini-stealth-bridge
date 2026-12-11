@@ -657,7 +657,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 									limitReached = true
 									limitedText = visibleText
 								}
-								if len(visibleText) > 240 && gemini.GeminiErrorReply(clean) == "" {
+								if len(visibleText) > 200 && gemini.GeminiErrorReply(clean) == "" {
 									if tail, ok := remainingStreamTail(visibleText, sentText); ok && tail != "" {
 										startStream(false)
 										emit(sseDeltaContent{Content: tail}, nil, nil)
@@ -665,7 +665,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 										lastActiveKeepaliveAt = time.Now()
 									}
 								}
-							} else if !mediaToolUsed && (toolStreamer == nil || !toolStreamer.SentAny()) && len(clean) > 240 && gemini.GeminiErrorReply(clean) == "" && !toolbridge.IsToolProtocolRefusal(clean) {
+							} else if !mediaToolUsed && (toolStreamer == nil || !toolStreamer.SentAny()) && len(clean) > 200 && gemini.GeminiErrorReply(clean) == "" && !toolbridge.IsToolProtocolRefusal(clean) {
 								if safePrefix := toolbridge.SafeStreamablePrefix(clean); len(safePrefix) > len(sentText) {
 									if tail, ok := remainingStreamTail(safePrefix, sentText); ok && tail != "" {
 										startStream(false)
@@ -1288,6 +1288,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 
 		if !opts.Temporary {
 			s.saveSessionContinuationWithHasher(account.ID, mid, messages, toolsRaw, toolChoiceRaw, hasher, content, oaCalls, lastCID, lastRID, candidateID, lastContextToken)
+			if cfg.AutoTitle {
+				s.maybeAutoTitle(account, lastCID, messages)
+			}
 		}
 
 		if stream {
