@@ -72,6 +72,10 @@ func TestMediaPlainFetchIsOptInAndHonorsConfigPrecedence(t *testing.T) {
 	if cfg := Load(); cfg.MediaPlainFetch || cfg.FieldSources["BRIDGE_MEDIA_PLAIN_FETCH"] != "env" {
 		t.Fatal("process environment must override config.env")
 	}
+	t.Setenv("BRIDGE_MODEL_TOOL_FLAG", "")
+	if Load().ModelToolFlag {
+		t.Fatal("BRIDGE_MODEL_TOOL_FLAG must be opt-in (false by default)")
+	}
 }
 
 func TestSaveEnvFileMergesConcurrentUpdates(t *testing.T) {

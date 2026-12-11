@@ -329,7 +329,9 @@ func FromEnv() *Config {
 		GroupTokens:             groupTokens,
 		IncludeGrounding:        lookupBool("BRIDGE_INCLUDE_GROUNDING", true),
 		DisableMCPWebSearch:     lookupBool("BRIDGE_DISABLE_MCP_WEB_SEARCH", false),
-		ModelToolFlag:           lookupBool("BRIDGE_MODEL_TOOL_FLAG", true),
+		// Opt-in only: Google currently rejects bare inner[49]=40 with upstream
+		// error code 1061 on live signed-in accounts.
+		ModelToolFlag:           lookupBool("BRIDGE_MODEL_TOOL_FLAG", false),
 		SearchTimeout:           time.Duration(lookupPositiveInt("BRIDGE_SEARCH_TIMEOUT_MS", 180000, 10000)) * time.Millisecond,
 		Temporary:               lookupBool("BRIDGE_TEMPORARY", false),
 		AutoTitle:               lookupBool("BRIDGE_AUTO_TITLE", false),
