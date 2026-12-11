@@ -962,6 +962,8 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 			upstreamCalls++
 			preDispatchMs.Store(time.Since(reqStartedAt).Milliseconds())
 			firstUpstreamFrameMs.Store(-1)
+			opts.NoFrameTimeout = noFrameTimeoutForAttempt(cfg, *model, effortStr, len(curPrompt))
+			opts.InterFrameTimeout = interFrameTimeoutForAttempt(cfg, opts.NoFrameTimeout)
 			upstream, streamErr = c.StreamGenerateLive(ctx, curPrompt, opts, func(update *gemini.LineParseResult) error {
 				if len(update.Frames) > 0 || update.AnsweredModelID != "" || strings.TrimSpace(update.Activity) != "" {
 					markPhase(&firstUpstreamFrameMs)

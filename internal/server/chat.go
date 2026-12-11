@@ -477,6 +477,8 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 			upstreamCalls++
 			preDispatchMs.Store(time.Since(reqStartedAt).Milliseconds())
 			firstUpstreamFrameMs.Store(-1)
+			opts.NoFrameTimeout = noFrameTimeoutForAttempt(cfg, *model, effortStr, len(curPrompt))
+			opts.InterFrameTimeout = interFrameTimeoutForAttempt(cfg, opts.NoFrameTimeout)
 			// Capacity and operator state are checked again at dispatch.
 			upstream, streamErr = c.StreamGenerateLive(ctx, curPrompt, opts, func(update *gemini.LineParseResult) error {
 				if len(update.Frames) > 0 || update.AnsweredModelID != "" || strings.TrimSpace(update.Activity) != "" {

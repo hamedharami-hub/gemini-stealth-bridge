@@ -290,38 +290,84 @@ func TestNoFrameTimeoutForAttemptTiering(t *testing.T) {
 	carbon := gemini.ModelInfo{ModelID: "95a4c0abcba24364", ModelName: "gemini-4-carbon"}
 	neon := gemini.ModelInfo{ModelID: "e6fa609c3fa255c0", ModelName: "gemini-4-neon"}
 
-	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "low"); got != 30*time.Second {
-		t.Fatalf("hydrogen low expected 30s, got %v", got)
+	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "low", 2000); got != 30*time.Second {
+		t.Fatalf("hydrogen low small expected 30s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "medium"); got != 60*time.Second {
+	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "low", 63000); got != 45*time.Second {
+		t.Fatalf("hydrogen low 63KB expected 45s, got %v", got)
+	}
+	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "low", 110000); got != 60*time.Second {
+		t.Fatalf("hydrogen low 110KB expected 60s, got %v", got)
+	}
+	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "low", 175000); got != 75*time.Second {
+		t.Fatalf("hydrogen low 175KB expected 75s, got %v", got)
+	}
+	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "low", 175000); got != 90*time.Second {
+		t.Fatalf("neon low 175KB expected 90s cap, got %v", got)
+	}
+	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "medium", 2000); got != 60*time.Second {
 		t.Fatalf("hydrogen medium expected 60s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "high"); got != 95*time.Second {
+	if got := noFrameTimeoutForAttempt(defaultCfg, hydrogen, "high", 2000); got != 95*time.Second {
 		t.Fatalf("hydrogen high expected 95s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(defaultCfg, carbon, "medium"); got != 60*time.Second {
+	if got := noFrameTimeoutForAttempt(defaultCfg, carbon, "medium", 2000); got != 60*time.Second {
 		t.Fatalf("carbon medium expected 60s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "low"); got != 45*time.Second {
+	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "low", 2000); got != 45*time.Second {
 		t.Fatalf("neon low expected 45s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "medium"); got != 75*time.Second {
+	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "medium", 2000); got != 75*time.Second {
 		t.Fatalf("neon medium expected 75s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "high"); got != 120*time.Second {
+	if got := noFrameTimeoutForAttempt(defaultCfg, neon, "high", 2000); got != 120*time.Second {
 		t.Fatalf("neon high expected 120s, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(explicitCfg, hydrogen, "low"); got != 180*time.Second {
+	if got := noFrameTimeoutForAttempt(explicitCfg, hydrogen, "low", 175000); got != 180*time.Second {
 		t.Fatalf("explicit BRIDGE_NO_FRAME_TIMEOUT_MS must be respected verbatim, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(explicitCfg, neon, "high"); got != 180*time.Second {
+	if got := noFrameTimeoutForAttempt(explicitCfg, neon, "high", 175000); got != 180*time.Second {
 		t.Fatalf("explicit BRIDGE_NO_FRAME_TIMEOUT_MS high must be respected verbatim, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(smallCfg, hydrogen, "low"); got != 50*time.Millisecond {
+	if got := noFrameTimeoutForAttempt(smallCfg, hydrogen, "low", 175000); got != 50*time.Millisecond {
 		t.Fatalf("small timeout must not be inflated, got %v", got)
 	}
-	if got := noFrameTimeoutForAttempt(smallCfg, neon, "high"); got != 50*time.Millisecond {
+	if got := noFrameTimeoutForAttempt(smallCfg, neon, "high", 175000); got != 50*time.Millisecond {
 		t.Fatalf("small timeout high must not be inflated, got %v", got)
+	}
+	if got := interFrameTimeoutForAttempt(defaultCfg, 30*time.Second); got != 60*time.Second {
+		t.Fatalf("post-frame floor for 30s low expected 60s, got %v", got)
+	}
+	if got := interFrameTimeoutForAttempt(defaultCfg, 95*time.Second); got != 95*time.Second {
+		t.Fatalf("post-frame floor for 95s high expected 95s, got %v", got)
+	}
+	if got := interFrameTimeoutForAttempt(explicitCfg, 30*time.Second); got != 30*time.Second {
+		t.Fatalf("explicit timeout must keep 30s post-frame, got %v", got)
+	}
+	if got := interFrameTimeoutForAttempt(smallCfg, 50*time.Millisecond); got != 50*time.Millisecond {
+		t.Fatalf("small timeout post-frame must stay 50ms, got %v", got)
+	}
+}
+
+func TestPickFallbackOrQueueUsesCoolingAccountWhenNoFreshExists(t *testing.T) {
+	now := time.Now()
+	srv := &Server{clock: func() time.Time { return now }}
+	srv.SetCfg(config.Config{AccountStrategy: "lru", ConcurrencyWaitTimeout: 5 * time.Second})
+
+	a1 := &AccountState{ID: "acct1", Models: []gemini.ModelInfo{testModel}, ModelsAt: now}
+	a2 := &AccountState{ID: "acct2", Models: []gemini.ModelInfo{testModel}, ModelsAt: now, Fails: 1, LastFail: now.Add(-5 * time.Second), LastError: "upstream_stalled"}
+	a3 := &AccountState{ID: "acct3", Models: []gemini.ModelInfo{testModel}, ModelsAt: now, Fails: 1, LastFail: now.Add(-5 * time.Second), LastError: "upstream_auth_error"}
+	srv.SetAccounts([]*AccountState{a1, a2, a3})
+
+	// acct1 was already tried, acct3 is auth-expired, and acct2 is only cooling.
+	// pickFallbackAccountOrQueue must still pick cooling acct2 rather than returning nil.
+	got, m := srv.pickFallbackAccountOrQueue(srv.Accounts(), map[string]bool{"acct1": true}, "", testModel.ModelName, nil)
+	if got == nil || m == nil || got.ID != "acct2" {
+		t.Fatalf("expected cooling fallback acct2, got %+v", got)
+	}
+	// Auth-expired acct3 must remain excluded even in the cooling fallback pass.
+	if got2, _ := srv.pickFallbackAccountOrQueue(srv.Accounts(), map[string]bool{"acct1": true, "acct2": true}, "", testModel.ModelName, nil); got2 != nil {
+		t.Fatalf("expired acct3 must never be chosen as fallback, got %q", got2.ID)
 	}
 }
 

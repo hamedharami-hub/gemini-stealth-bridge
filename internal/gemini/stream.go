@@ -48,6 +48,12 @@ type StreamOptions struct {
 	// status after HTTP 200 headers. New activity can extend the wait; repeated
 	// activity, empty candidates, and keepalive envelopes cannot.
 	NoFrameTimeout time.Duration
+	// InterFrameTimeout bounds the stall window after the first meaningful frame
+	// or activity has arrived. When unset, it defaults to NoFrameTimeout.
+	InterFrameTimeout time.Duration
+	// DisableModelToolFlag suppresses the web app's inner[49]=40 tool flag
+	// workaround when explicitly disabled by operator configuration.
+	DisableModelToolFlag bool
 }
 
 // defaultNoFrameTimeout bounds a StreamGenerate that never yields a candidate
@@ -55,6 +61,20 @@ type StreamOptions struct {
 // answering with keepalive envelopes is not slow, it is dead, and holding the
 // caller until the transport gives up costs the whole request.
 const defaultNoFrameTimeout = 180 * time.Second
+
+// modelToolFlags maps a Gemini web model number to the value the web client
+// puts in inner[49]. 1 = 4 Hydrogen, 3 = 4 Neon, 6 = Auto, 8 = 4 Carbon.
+// On a signed-in paid account the server expects 40 alongside a per-prompt
+// botguard token a cookie client cannot compute; without it Neon and Carbon
+// answer with "I'm having a hard time fulfilling your request." and
+// Hydrogen/Auto stall for 30-60s before failing. Hydrogen and Auto only need
+// it on the standard tier (low): asking for medium/high reasoning already
+// satisfies the server, and adding 40 there silently downgrades the reply.
+var modelToolFlags = map[int]int{1: 40, 3: 40, 6: 40, 8: 40}
+
+// modelToolFlagStandardOnly lists the models whose flag must not be sent on a
+// thinking request, for the reason above.
+var modelToolFlagStandardOnly = map[int]bool{1: true, 6: true}
 
 // StreamResponse captures the final HTTP status, headers, and conversation state from StreamGenerateLive.
 type StreamResponse struct {
@@ -349,6 +369,19 @@ func (ac *AccountClient) BuildInnerRequest(prompt string, opts StreamOptions) (i
 		modelHeader = BuildModelHeader(*opts.Model, thinkLvl, fSid)
 	}
 
+	// Field 49 carries the web app's tool flag. For 4 Neon (3) and 4 Carbon (8)
+	// and standard-tier 4 Hydrogen (1) / Auto (6), omitting it causes signed-in
+	// paid accounts to stall for 30-60s or return canned error replies.
+	if !opts.DisableModelToolFlag {
+		if num, ok := inner[79].(int); ok {
+			if flag, ok := modelToolFlags[num]; ok && inner[49] == nil {
+				if !modelToolFlagStandardOnly[num] || thinkLvl <= 1 {
+					inner[49] = flag
+				}
+			}
+		}
+	}
+
 	b, _ := json.Marshal(inner)
 	return string(b), uuidVal, modelHeader
 }
@@ -473,6 +506,10 @@ func (ac *AccountClient) streamGenerateLocked(
 	if firstFrameTimeout <= 0 {
 		firstFrameTimeout = defaultNoFrameTimeout
 	}
+	interFrameTimeout := opts.InterFrameTimeout
+	if interFrameTimeout <= 0 {
+		interFrameTimeout = firstFrameTimeout
+	}
 	noFrameCtx, frameWatch := newPendingFrameWatchdog(ctx)
 	defer frameWatch.Release()
 	emitLine := func(line string) error {
@@ -540,10 +577,10 @@ func (ac *AccountClient) streamGenerateLocked(
 		if sawDone || sawStreamEnd {
 			frameWatch.Disarm()
 		} else if progress {
-			frameWatch.Reset(firstFrameTimeout)
+			frameWatch.Reset(interFrameTimeout)
 		} else if activity := strings.TrimSpace(parsed.Activity); activity != "" && activity != lastActivity {
 			lastActivity = activity
-			frameWatch.Reset(firstFrameTimeout)
+			frameWatch.Reset(interFrameTimeout)
 		}
 		frameCount += len(parsed.Frames)
 		if sawCandidate || progress || parsed.AnsweredModelID != "" || strings.TrimSpace(parsed.Activity) != "" {

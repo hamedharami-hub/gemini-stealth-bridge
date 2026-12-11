@@ -1177,33 +1177,42 @@ func (s *Server) consumeSessionCacheForGeneration(accountID, modelName string, h
 // pickFallbackAccount selects an immediately ready replacement and records one
 // request on it. A candidate that loses the admission race is skipped.
 func (s *Server) pickFallbackAccount(accts []*AccountState, tried map[string]bool, originGroup string, requested string, hasher *prompt.HistoryHasher) (*AccountState, *gemini.ModelInfo) {
-	return s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, false)
+	return s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, false, false)
 }
 
-// pickFallbackAccountOrQueue prefers an immediately ready replacement first,
-// and if all remaining healthy candidates are only at their concurrent stream
-// cap (with ConcurrencyWaitTimeout > 0), selects a healthy non-RPM-limited
-// candidate so the caller queues onto it instead of dropping the request.
+// pickFallbackAccountOrQueue prefers an immediately ready non-cooling
+// replacement first, then a non-cooling queueable candidate, and finally falls
+// back to a healthy (non-banned, non-expired, non-exhausted) cooling candidate
+// so a burst of transient stalls never strands failover at AT=1, SW=0.
 func (s *Server) pickFallbackAccountOrQueue(accts []*AccountState, tried map[string]bool, originGroup string, requested string, hasher *prompt.HistoryHasher) (*AccountState, *gemini.ModelInfo) {
-	if a, m := s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, false); a != nil && m != nil {
+	canQueue := s.cfgSnapshot().ConcurrencyWaitTimeout > 0
+	if a, m := s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, false, false); a != nil && m != nil {
 		return a, m
 	}
-	if s.cfgSnapshot().ConcurrencyWaitTimeout <= 0 {
-		return nil, nil
+	if canQueue {
+		if a, m := s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, true, false); a != nil && m != nil {
+			return a, m
+		}
 	}
-	return s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, true)
+	if a, m := s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, false, true); a != nil && m != nil {
+		return a, m
+	}
+	if canQueue {
+		return s.pickFallbackAccountInternal(accts, tried, originGroup, requested, hasher, true, true)
+	}
+	return nil, nil
 }
 
-func (s *Server) pickFallbackAccountInternal(accts []*AccountState, tried map[string]bool, originGroup string, requested string, hasher *prompt.HistoryHasher, ignoreConcurrency bool) (*AccountState, *gemini.ModelInfo) {
+func (s *Server) pickFallbackAccountInternal(accts []*AccountState, tried map[string]bool, originGroup string, requested string, hasher *prompt.HistoryHasher, ignoreConcurrency bool, allowCooling bool) (*AccountState, *gemini.ModelInfo) {
 	if s.rotate() {
-		return s.pickRotateFallbackInternal(accts, tried, originGroup, requested, ignoreConcurrency)
+		return s.pickRotateFallbackInternal(accts, tried, originGroup, requested, ignoreConcurrency, allowCooling)
 	}
 	var rejected map[string]bool
 	skip := func(a *AccountState) bool {
 		return rejected[a.ID] || !canTryFallback(a, tried, originGroup)
 	}
 	for {
-		a, m := s.rankedReadyAccountInternal(accts, requested, hasher, skip, ignoreConcurrency)
+		a, m := s.rankedReadyAccountInternal(accts, requested, hasher, skip, ignoreConcurrency, allowCooling)
 		if a == nil {
 			return nil, nil
 		}
@@ -1233,10 +1242,10 @@ func canTryFallback(a *AccountState, tried map[string]bool, originGroup string) 
 }
 
 func (s *Server) rankedReadyAccount(accts []*AccountState, requested string, hasher *prompt.HistoryHasher, skip func(*AccountState) bool) (*AccountState, *gemini.ModelInfo) {
-	return s.rankedReadyAccountInternal(accts, requested, hasher, skip, false)
+	return s.rankedReadyAccountInternal(accts, requested, hasher, skip, false, false)
 }
 
-func (s *Server) rankedReadyAccountInternal(accts []*AccountState, requested string, hasher *prompt.HistoryHasher, skip func(*AccountState) bool, ignoreConcurrency bool) (*AccountState, *gemini.ModelInfo) {
+func (s *Server) rankedReadyAccountInternal(accts []*AccountState, requested string, hasher *prompt.HistoryHasher, skip func(*AccountState) bool, ignoreConcurrency bool, allowCooling bool) (*AccountState, *gemini.ModelInfo) {
 	var best *AccountState
 	var bestModel *gemini.ModelInfo
 	var bestLoad int
@@ -1251,7 +1260,7 @@ func (s *Server) rankedReadyAccountInternal(accts []*AccountState, requested str
 		if a == nil || (skip != nil && skip(a)) {
 			continue
 		}
-		m, ok := s.accountReadyInternal(a, requested, ignoreConcurrency)
+		m, ok := s.accountReadyInternal(a, requested, ignoreConcurrency, allowCooling)
 		if !ok {
 			continue
 		}
@@ -1450,10 +1459,10 @@ func (t *requestStallTracker) rollbackAll(s *Server) {
 
 // noFrameTimeoutForAttempt returns the first-frame watchdog deadline for an
 // attempt. An explicit BRIDGE_NO_FRAME_TIMEOUT_MS always wins verbatim; under
-// the default ceiling, deadlines scale by thinking effort and model family so
-// stalled low/medium turns fail over promptly without clipping deep high-effort
-// thinking turns or large prompts.
-func noFrameTimeoutForAttempt(cfg config.Config, model gemini.ModelInfo, effort string) time.Duration {
+// the default ceiling, deadlines scale by thinking effort, model family, and
+// outgoing prompt size so stalled small turns fail over promptly without
+// clipping large agent prompts or deep high-effort thinking turns.
+func noFrameTimeoutForAttempt(cfg config.Config, model gemini.ModelInfo, effort string, promptBytes int) time.Duration {
 	if cfg.NoFrameTimeout <= 0 {
 		return 0
 	}
@@ -1467,26 +1476,40 @@ func noFrameTimeoutForAttempt(cfg config.Config, model gemini.ModelInfo, effort 
 		strings.Contains(name, "lite") ||
 		strings.Contains(name, "adapts") ||
 		strings.Contains(name, "auto")
-	var capDur time.Duration
+	var capDur, maxEffortCap time.Duration
 	switch effort {
 	case "low":
+		maxEffortCap = 90 * time.Second
 		if fastModel {
 			capDur = 30 * time.Second
 		} else {
 			capDur = 45 * time.Second
 		}
 	case "medium":
+		maxEffortCap = 120 * time.Second
 		if fastModel {
 			capDur = 60 * time.Second
 		} else {
 			capDur = 75 * time.Second
 		}
 	default: // "high" or unspecified deep thinking
+		maxEffortCap = 150 * time.Second
 		if fastModel {
 			capDur = 95 * time.Second
 		} else {
 			capDur = 120 * time.Second
 		}
+	}
+	switch {
+	case promptBytes >= 150000:
+		capDur += 45 * time.Second
+	case promptBytes >= 100000:
+		capDur += 30 * time.Second
+	case promptBytes >= 48000:
+		capDur += 15 * time.Second
+	}
+	if capDur > maxEffortCap {
+		capDur = maxEffortCap
 	}
 	if cfg.NoFrameTimeout > capDur {
 		return capDur
@@ -1494,11 +1517,31 @@ func noFrameTimeoutForAttempt(cfg config.Config, model gemini.ModelInfo, effort 
 	return cfg.NoFrameTimeout
 }
 
+// interFrameTimeoutForAttempt returns the post-first-frame watchdog deadline.
+// Once Google starts yielding frames or activity, low-effort streams get at
+// least a 60s inter-frame floor (bounded by cfg.NoFrameTimeout) so generation
+// pauses do not abort mid-answer with 502 incomplete_upstream_response.
+func interFrameTimeoutForAttempt(cfg config.Config, firstFrame time.Duration) time.Duration {
+	if firstFrame <= 0 || cfg.NoFrameTimeoutExplicit {
+		return firstFrame
+	}
+	const floor = 60 * time.Second
+	if firstFrame >= floor {
+		return firstFrame
+	}
+	if cfg.NoFrameTimeout < floor {
+		if cfg.NoFrameTimeout > firstFrame {
+			return cfg.NoFrameTimeout
+		}
+		return firstFrame
+	}
+	return floor
+}
+
 // fillFirstFailCooldown temporarily demotes an account that just failed so a
 // broken top-priority account is not hammered, while still letting it win again
-// once the cooldown elapses (rank alone would otherwise demote it forever,
-// because a demoted account never gets the success that resets Fails).
-const fillFirstFailCooldown = 60 * time.Second
+// once the short cooldown elapses.
+const fillFirstFailCooldown = 20 * time.Second
 
 func (s *Server) accountCooling(a *AccountState) bool {
 	if a == nil {
@@ -1599,10 +1642,10 @@ func (s *Server) accountRateLimitedInternal(a *AccountState, ignoreConcurrency b
 // accountReady is the shared pool eligibility check. Session busy state is a
 // scheduling preference, unlike a configured per-account concurrency limit.
 func (s *Server) accountReady(a *AccountState, requested string) (*gemini.ModelInfo, bool) {
-	return s.accountReadyInternal(a, requested, false)
+	return s.accountReadyInternal(a, requested, false, false)
 }
 
-func (s *Server) accountReadyInternal(a *AccountState, requested string, ignoreConcurrency bool) (*gemini.ModelInfo, bool) {
+func (s *Server) accountReadyInternal(a *AccountState, requested string, ignoreConcurrency bool, allowCooling bool) (*gemini.ModelInfo, bool) {
 	if a == nil {
 		return nil, false
 	}
@@ -1621,7 +1664,7 @@ func (s *Server) accountReadyInternal(a *AccountState, requested string, ignoreC
 	if err := s.checkPreFlightQuotaInternal(a, *m, m.ModelName, true); err != nil {
 		return nil, false
 	}
-	if s.accountCooling(a) {
+	if !allowCooling && s.accountCooling(a) {
 		return nil, false
 	}
 	if s.accountRateLimitedInternal(a, ignoreConcurrency) {
@@ -1689,10 +1732,10 @@ func (s *Server) resolveRotateAccount(accts []*AccountState, requested string, h
 // pickRotateFallback advances the rotation from the failed account to the next
 // one that can serve the request, wrapping around the list.
 func (s *Server) pickRotateFallback(accts []*AccountState, tried map[string]bool, originGroup string, requested string) (*AccountState, *gemini.ModelInfo) {
-	return s.pickRotateFallbackInternal(accts, tried, originGroup, requested, false)
+	return s.pickRotateFallbackInternal(accts, tried, originGroup, requested, false, false)
 }
 
-func (s *Server) pickRotateFallbackInternal(accts []*AccountState, tried map[string]bool, originGroup string, requested string, ignoreConcurrency bool) (*AccountState, *gemini.ModelInfo) {
+func (s *Server) pickRotateFallbackInternal(accts []*AccountState, tried map[string]bool, originGroup string, requested string, ignoreConcurrency bool, allowCooling bool) (*AccountState, *gemini.ModelInfo) {
 	if len(accts) == 0 {
 		return nil, nil
 	}
@@ -1708,7 +1751,7 @@ func (s *Server) pickRotateFallbackInternal(accts []*AccountState, tried map[str
 			if !canTryFallback(cand, tried, originGroup) {
 				continue
 			}
-			m, ok := s.accountReadyInternal(cand, requested, ignoreConcurrency)
+			m, ok := s.accountReadyInternal(cand, requested, ignoreConcurrency, allowCooling)
 			if !ok {
 				continue
 			}
@@ -2174,15 +2217,15 @@ func (s *Server) prepareGeneration(
 		effortStr = "high"
 	}
 	opts := gemini.StreamOptions{
-		Model:           model,
-		ThinkingLevel:   thinkLvl,
-		Temporary:       tempReq || cfg.Temporary,
-		Language:        cfg.Locale,
-		DisableTools:    false,
-		HasTools:        hasTools,
-		ProtocolMode:    cfg.ProtocolMode,
-		PersonalContext: cfg.PersonalContext,
-		NoFrameTimeout:  noFrameTimeoutForAttempt(cfg, *model, effortStr),
+		Model:                model,
+		ThinkingLevel:        thinkLvl,
+		Temporary:            tempReq || cfg.Temporary,
+		Language:             cfg.Locale,
+		DisableTools:         false,
+		HasTools:             hasTools,
+		ProtocolMode:         cfg.ProtocolMode,
+		PersonalContext:      cfg.PersonalContext,
+		DisableModelToolFlag: !cfg.ModelToolFlag,
 	}
 
 	curPrompt := fullPrompt
@@ -2206,6 +2249,8 @@ func (s *Server) prepareGeneration(
 			}
 		}
 	}
+	opts.NoFrameTimeout = noFrameTimeoutForAttempt(cfg, *model, effortStr, len(curPrompt))
+	opts.InterFrameTimeout = interFrameTimeoutForAttempt(cfg, opts.NoFrameTimeout)
 	if len(overflowParts) > 0 && len(opts.Metadata) == 0 {
 		account.mu.Lock()
 		account.offloadRequests++
