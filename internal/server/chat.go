@@ -99,6 +99,9 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 	model := prep.model
 	mid := prep.mid
 	requested := prep.requested
+	autoFallbackRequested := prep.autoFallbackRequested
+	smartAutoFrom := prep.smartAutoFrom
+	smartAutoReason := prep.smartAutoReason
 	effortStr := prep.effortStr
 	hasTools := prep.hasTools
 	toolNames := toolbridge.ContractToolNames(prep.contract)
@@ -782,6 +785,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 				errCode == "upstream_auth_error" ||
 				errCode == "auth_redirect" ||
 				(len(opts.Metadata) > 0 && (errCode == "upstream_stalled" || errCode == "upstream_timeout")) ||
+				(autoFallbackRequested != "" && (errCode == "model_substitution" || errStatus == 429 || errCode == "rate_limit_error" || errCode == "model_not_found")) ||
 				(scope.AccountID == "" && (errCode == "account_disabled" ||
 					errCode == "model_substitution" ||
 					errCode == "model_label_mismatch" ||
@@ -792,7 +796,10 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					errCode == "upstream_timeout" ||
 					errCode == "model_identity_unknown" ||
 					errCode == "model_identity_conflict"))) && !payloadCommitted()
-			canRetryMore := attempt+1 < maxAttempts && upstreamCalls < maxUpstream &&
+			smartAutoFallbackEligible := autoFallbackRequested != "" && !payloadCommitted() && ctx.Err() == nil &&
+				(retryDeadline.IsZero() || time.Now().Before(retryDeadline)) &&
+				(errCode == "model_substitution" || errStatus == 429 || errCode == "rate_limit_error" || errCode == "model_not_found")
+			canRetryMore := ((attempt+1 < maxAttempts && upstreamCalls < maxUpstream) || smartAutoFallbackEligible) &&
 				(retryDeadline.IsZero() || time.Now().Before(retryDeadline)) &&
 				(!responseCommitted() || inStreamRetryable) && ctx.Err() == nil &&
 				errCode != "account_banned"
@@ -824,7 +831,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 						continue
 					}
 				}
-				if errCode == "model_substitution" || errStatus == 429 || errCode == "rate_limit_error" {
+				if errCode == "model_substitution" || errStatus == 429 || errCode == "rate_limit_error" || (errCode == "model_not_found" && autoFallbackRequested != "") {
 					lastRetryReason = errCode
 					if lastRetryReason == "" {
 						lastRetryReason = "rate_limit_error"
@@ -832,7 +839,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 					// Switching accounts is a pool-only operation and can only happen
 					// before any response bytes commit the current attempt.
 					switched := false
-					if scope.AccountID == "" {
+					if scope.AccountID == "" && attempt+1 < maxAttempts && upstreamCalls < maxUpstream {
 						if nextAcct, nextModel := s.pickFallbackAccountOrQueue(accts, triedAccounts, originGroup, requested, hasher); nextAcct != nil && nextModel != nil {
 							triedAccounts[nextAcct.ID] = true
 							assignAccount(nextAcct, nextModel)
@@ -841,6 +848,33 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 							curPrompt = fullPrompt
 							attachmentParts = fullAttachmentParts
 							switched = true
+							continue
+						}
+					}
+					if !switched && autoFallbackRequested != "" && !payloadCommitted() && ctx.Err() == nil {
+						if errCode == "model_substitution" {
+							s.recordModelExhausted(account, model.ModelName)
+						}
+						fbTarget := autoFallbackRequested
+						autoFallbackRequested = ""
+						if fbAcct, fbModel := s.resolveSmartAutoFallbackAccount(accts, scope, account, originGroup, fbTarget, hasher); fbAcct != nil && fbModel != nil {
+							requested = fbTarget
+							smartAutoReason = "runtime_fallback"
+							triedAccounts = map[string]bool{fbAcct.ID: true}
+							assignAccount(fbAcct, fbModel)
+							opts.ThinkingLevel = gemini.ThinkingLevelForModel(extractEffortFromBody(body), *fbModel, strconv.Itoa(cfg.DefaultThinking))
+							effortStr = effortStringForThinkingLevel(opts.ThinkingLevel)
+							opts.Metadata = nil
+							opts.Files = nil
+							curPrompt = fullPrompt
+							attachmentParts = fullAttachmentParts
+							lastRetryReason = "smart_auto_fallback"
+							if attempt+1 >= maxAttempts {
+								maxAttempts = attempt + 2
+							}
+							if upstreamCalls >= maxUpstream {
+								maxUpstream = upstreamCalls + 1
+							}
 							continue
 						}
 					}
@@ -1107,6 +1141,8 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 				"done_ms":            totalMs,
 				"account_switches":   accountSwitches.Load(),
 				"requested_model":    mid,
+				"smart_auto_from":    smartAutoFrom,
+				"smart_auto_reason":  smartAutoReason,
 				"served_model":       servedID,
 				"served_label":       servedLabel,
 				"label_mismatch":     gemini.ServedLabelMismatch(*model, servedID, servedLabel),
@@ -1398,6 +1434,8 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 			"done_ms":               totalMs,
 			"account_switches":      accountSwitches.Load(),
 			"requested_model":       mid,
+			"smart_auto_from":       smartAutoFrom,
+			"smart_auto_reason":     smartAutoReason,
 			"served_model":          servedID,
 			"served_label":          servedLabel,
 			"label_mismatch":        labelMismatch,

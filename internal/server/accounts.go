@@ -914,6 +914,13 @@ func modelFamilyTokens(modelName string) []string {
 			family = append(family, tok)
 		}
 	}
+	// The Auto router tier ("gemini-adapts-to-your-needs" / "gemini-auto") has
+	// its own quota family and must not be blocked by synthetic substitution
+	// cooldowns recorded against fixed frontier/everyday tiers like 4 Hydrogen
+	// or 4 Neon. Account-wide 5h/weekly buckets are still checked separately.
+	if isAutoRouterModelName(name) {
+		family = append(family, "auto", "adapts-to-your-needs")
+	}
 	return family
 }
 
@@ -1946,8 +1953,11 @@ type preparedGeneration struct {
 	account             *AccountState
 	model               *gemini.ModelInfo
 	mid                 string
-	requested           string
-	effortStr           string
+	requested             string
+	autoFallbackRequested string
+	smartAutoFrom         string
+	smartAutoReason       string
+	effortStr             string
 	contract            *toolbridge.Contract
 	hasTools            bool
 	stream              bool
@@ -2022,6 +2032,17 @@ func (s *Server) prepareGeneration(
 		return nil, err
 	}
 
+	hasTools := len(contract.Tools) > 0 && contract.ChoiceMode != "none"
+	autoFallbackRequested := ""
+	smartAutoFrom := ""
+	smartAutoReason := ""
+	if promoted, reason := shouldSmartAutoPromote(cfg, requested, hasTools, messages); promoted != "" {
+		autoFallbackRequested = requested
+		smartAutoFrom = requested
+		smartAutoReason = reason
+		requested = promoted
+	}
+
 	candidatePool := accts
 	if scope.AccountID == "" && scope.Group != "" {
 		grouped := make([]*AccountState, 0, len(accts))
@@ -2039,120 +2060,37 @@ func (s *Server) prepareGeneration(
 		candidatePool = grouped
 	}
 
-	var (
-		account        *AccountState
-		model          *gemini.ModelInfo
-		mid            string
-		initialRelease func()
-		lastErr        error
-	)
-	var waitDeadline time.Time
-	if cfg.ConcurrencyWaitTimeout > 0 {
-		waitDeadline = time.Now().Add(cfg.ConcurrencyWaitTimeout)
+	account, model, mid, initialRelease, lastErr, err := s.selectAccountForTarget(ctx, cfg, accts, candidatePool, scope, requested, hasher)
+	if err != nil && autoFallbackRequested == "" {
+		return nil, err
 	}
-	maxWaiters := max(len(candidatePool), 1) * max(cfg.MaxQueueDepth, 4)
-
-	for {
-		rejected := make(map[string]bool, len(candidatePool))
-		sawConcurrencyLimit := false
-		maxTries := 1
-		if scope.AccountID == "" && len(candidatePool) > 1 {
-			maxTries = len(candidatePool)
+	// If smart-auto promotion could not find any usable/quota-available account
+	// for the promoted target (e.g. 4 Hydrogen exhausted or absent on the pool),
+	// fall back cleanly to the caller's original Auto model instead of erroring.
+	if account == nil && autoFallbackRequested != "" {
+		fbTarget := autoFallbackRequested
+		fbAccount, fbModel, fbMid, fbRel, fbLastErr, fbErr := s.selectAccountForTarget(ctx, cfg, accts, candidatePool, scope, fbTarget, hasher)
+		if fbErr != nil {
+			return nil, fbErr
 		}
-		for tryIdx := 0; tryIdx < maxTries; tryIdx++ {
-			var poolSlice []*AccountState
-			if len(rejected) == 0 {
-				poolSlice = accts
-			} else {
-				poolSlice = make([]*AccountState, 0, len(accts))
-				for _, a := range accts {
-					if a != nil && !rejected[a.ID] {
-						poolSlice = append(poolSlice, a)
-					}
-				}
+		if fbAccount != nil {
+			account = fbAccount
+			model = fbModel
+			mid = fbMid
+			initialRelease = fbRel
+			lastErr = nil
+			requested = fbTarget
+			autoFallbackRequested = ""
+			smartAutoReason = "preflight_fallback"
+		} else {
+			if fbLastErr != nil {
+				lastErr = fbLastErr
 			}
-			cand := s.resolveChatAccount(poolSlice, scope, requested, hasher)
-			if cand == nil {
-				break
-			}
-			rejected[cand.ID] = true
-			if bErr := accountBlockedError(cand); bErr != nil {
-				lastErr = bErr
-				if scope.AccountID != "" {
-					return nil, bErr
-				}
-				continue
-			}
-			cand.mu.RLock()
-			hasModels := len(cand.Models) > 0
-			cand.mu.RUnlock()
-			if !hasModels {
-				s.RefreshAccount(ctx, cand, false)
-			}
-			cand.mu.RLock()
-			hasModels = len(cand.Models) > 0
-			mErr := cand.ModelsError
-			cand.mu.RUnlock()
-			if !hasModels && mErr != nil {
-				lastErr = mErr
-				if scope.AccountID != "" {
-					return nil, mErr
-				}
-				continue
-			}
-			m := resolveModelOnAccount(cand, requested)
-			if m == nil {
-				reqLabel := requested
-				if reqLabel == "" {
-					reqLabel = "(unspecified)"
-				}
-				notFoundErr := transport.NewUpstreamError(fmt.Sprintf("account %s cannot serve model %s", cand.ID, reqLabel), 404, "model_not_found", nil, nil)
-				if lastErr == nil {
-					lastErr = notFoundErr
-				}
-				if scope.AccountID != "" {
-					return nil, notFoundErr
-				}
-				continue
-			}
-			if qErr := s.checkPreFlightQuota(cand, *m, m.ModelName); qErr != nil {
-				lastErr = qErr
-				if scope.AccountID != "" {
-					return nil, qErr
-				}
-				continue
-			}
-			rel, rErr := s.checkAndReserveAccountStream(cand, true)
-			if rErr != nil {
-				lastErr = rErr
-				if isConcurrencyLimitError(rErr) {
-					sawConcurrencyLimit = true
-				}
-				if scope.AccountID != "" && !isConcurrencyLimitError(rErr) {
-					return nil, rErr
-				}
-				if scope.AccountID != "" {
-					break
-				}
-				continue
-			}
-			account = cand
-			model = m
-			mid = m.ModelName
-			initialRelease = rel
-			break
+			requested = fbTarget
+			autoFallbackRequested = ""
 		}
-		if account != nil || !sawConcurrencyLimit || waitDeadline.IsZero() {
-			break
-		}
-		waited, wErr := s.waitForAccountSlot(ctx, waitDeadline, maxWaiters)
-		if wErr != nil {
-			return nil, wErr
-		}
-		if !waited {
-			break
-		}
-		lastErr = nil
+	} else if err != nil {
+		return nil, err
 	}
 
 	if account == nil {
@@ -2215,7 +2153,6 @@ func (s *Server) prepareGeneration(
 	fullAttachmentParts = append(fullAttachmentParts, imageParts...)
 	attachmentParts := fullAttachmentParts
 
-	hasTools := len(contract.Tools) > 0 && contract.ChoiceMode != "none"
 	stream, _ := body["stream"].(bool)
 	buffered := cfg.RejectDowngrade || hasTools
 	if strings.EqualFold(cfg.StreamBufferMode, "eager") {
@@ -2226,6 +2163,9 @@ func (s *Server) prepareGeneration(
 	effortVal := extractEffortFromBody(body)
 	if (effortVal == nil || effortVal == "") && inlineThink != "" {
 		effortVal = inlineThink
+	}
+	if (effortVal == nil || effortVal == "") && autoFallbackRequested != "" && cfg.SmartAutoEffort != "" {
+		effortVal = cfg.SmartAutoEffort
 	}
 	if isLightweightTitleRequest(messages) {
 		if effortVal == nil || effortVal == "" {
@@ -2288,10 +2228,13 @@ func (s *Server) prepareGeneration(
 	return &preparedGeneration{
 		accts:               accts,
 		account:             account,
-		model:               model,
-		mid:                 mid,
-		requested:           requested,
-		effortStr:           effortStr,
+		model:                 model,
+		mid:                   mid,
+		requested:             requested,
+		autoFallbackRequested: autoFallbackRequested,
+		smartAutoFrom:         smartAutoFrom,
+		smartAutoReason:       smartAutoReason,
+		effortStr:             effortStr,
 		contract:            contract,
 		toolsRaw:            toolsRaw,
 		hasTools:            hasTools,
@@ -2313,7 +2256,7 @@ func (s *Server) prepareGeneration(
 	}, nil
 }
 
-var lightweightTitleRe = regexp.MustCompile(`(?i)(?:\b(?:generate\s+a\s+(?:concise|short|brief)[,\s]+(?:single[- ]line\s+)?(?:task\s+|session\s+|chat\s+|conversation\s+)?title|write\s+a\s+(?:concise|short|brief)\s+(?:3[-–]6\s+word\s+)?title\s+for\s+this|summarize\s+this\s+(?:conversation|message|chat)\s+(?:in|into)\s+a\s+short\s+title)\b|you\s+name\s+conversations\b|reply\s+with\s+(?:only\s+)?(?:a|the)\s+title\b|name\s+the\s+conversation\b)`)
+var lightweightTitleRe = regexp.MustCompile(`(?i)(?:\b(?:generate\s+a\s+(?:concise|short|brief)[,\s]+(?:single[- ]line\s+|3[-–]6\s+word\s+)?(?:task\s+|session\s+|chat\s+|conversation\s+)?title|write\s+a\s+(?:concise|short|brief)\s+(?:3[-–]6\s+word\s+)?title\s+for\s+this|summarize\s+this\s+(?:conversation|message|chat)\s+(?:in|into)\s+a\s+short\s+title)\b|you\s+name\s+conversations\b|reply\s+with\s+(?:only\s+)?(?:a|the)\s+title\b|name\s+the\s+conversation\b)`)
 
 const titleRequestMaxChars = 20000
 
@@ -2330,4 +2273,214 @@ func isLightweightTitleRequest(messages []map[string]any) bool {
 		}
 	}
 	return false
+}
+
+func isAutoRouterModelName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "gemini-adapts-to-your-needs", "gemini-auto", "auto", "adapts-to-your-needs":
+		return true
+	default:
+		return false
+	}
+}
+
+func estimateMessagesTextBytes(messages []map[string]any) int {
+	total := 0
+	for _, m := range messages {
+		if m == nil {
+			continue
+		}
+		switch c := m["content"].(type) {
+		case string:
+			total += len(c)
+		case []any:
+			for _, part := range c {
+				pm, _ := part.(map[string]any)
+				if pm == nil {
+					continue
+				}
+				if t, ok := pm["text"].(string); ok {
+					total += len(t)
+				}
+			}
+		}
+	}
+	return total
+}
+
+// shouldSmartAutoPromote decides whether an Auto router request should be
+// promoted to cfg.SmartAutoToolsModel (e.g. gemini-4-hydrogen) to avoid
+// upstream Auto downgrading agent/tool turns to 3.5 Flash-Lite.
+func shouldSmartAutoPromote(cfg config.Config, requested string, hasTools bool, messages []map[string]any) (string, string) {
+	target := strings.TrimSpace(cfg.SmartAutoToolsModel)
+	if target == "" || !isAutoRouterModelName(requested) || isAutoRouterModelName(target) || strings.EqualFold(target, requested) {
+		return "", ""
+	}
+	if isLightweightTitleRequest(messages) {
+		return "", ""
+	}
+	if hasTools {
+		return target, "tools"
+	}
+	if cfg.SmartAutoLongBytes > 0 && estimateMessagesTextBytes(messages) >= cfg.SmartAutoLongBytes {
+		return target, "long_prompt"
+	}
+	return "", ""
+}
+
+func (s *Server) selectAccountForTarget(
+	ctx context.Context,
+	cfg config.Config,
+	accts []*AccountState,
+	candidatePool []*AccountState,
+	scope AuthScope,
+	requested string,
+	hasher *prompt.HistoryHasher,
+) (account *AccountState, model *gemini.ModelInfo, mid string, initialRelease func(), lastErr error, fatalErr error) {
+	var waitDeadline time.Time
+	if cfg.ConcurrencyWaitTimeout > 0 {
+		waitDeadline = time.Now().Add(cfg.ConcurrencyWaitTimeout)
+	}
+	maxWaiters := max(len(candidatePool), 1) * max(cfg.MaxQueueDepth, 4)
+
+	for {
+		rejected := make(map[string]bool, len(candidatePool))
+		sawConcurrencyLimit := false
+		maxTries := 1
+		if scope.AccountID == "" && len(candidatePool) > 1 {
+			maxTries = len(candidatePool)
+		}
+		for tryIdx := 0; tryIdx < maxTries; tryIdx++ {
+			var poolSlice []*AccountState
+			if len(rejected) == 0 {
+				poolSlice = accts
+			} else {
+				poolSlice = make([]*AccountState, 0, len(accts))
+				for _, a := range accts {
+					if a != nil && !rejected[a.ID] {
+						poolSlice = append(poolSlice, a)
+					}
+				}
+			}
+			cand := s.resolveChatAccount(poolSlice, scope, requested, hasher)
+			if cand == nil {
+				break
+			}
+			rejected[cand.ID] = true
+			if bErr := accountBlockedError(cand); bErr != nil {
+				lastErr = bErr
+				if scope.AccountID != "" {
+					return nil, nil, "", nil, lastErr, bErr
+				}
+				continue
+			}
+			cand.mu.RLock()
+			hasModels := len(cand.Models) > 0
+			cand.mu.RUnlock()
+			if !hasModels {
+				s.RefreshAccount(ctx, cand, false)
+			}
+			cand.mu.RLock()
+			hasModels = len(cand.Models) > 0
+			mErr := cand.ModelsError
+			cand.mu.RUnlock()
+			if !hasModels && mErr != nil {
+				lastErr = mErr
+				if scope.AccountID != "" {
+					return nil, nil, "", nil, lastErr, mErr
+				}
+				continue
+			}
+			m := resolveModelOnAccount(cand, requested)
+			if m == nil {
+				reqLabel := requested
+				if reqLabel == "" {
+					reqLabel = "(unspecified)"
+				}
+				notFoundErr := transport.NewUpstreamError(fmt.Sprintf("account %s cannot serve model %s", cand.ID, reqLabel), 404, "model_not_found", nil, nil)
+				if lastErr == nil {
+					lastErr = notFoundErr
+				}
+				if scope.AccountID != "" {
+					return nil, nil, "", nil, lastErr, notFoundErr
+				}
+				continue
+			}
+			if qErr := s.checkPreFlightQuota(cand, *m, m.ModelName); qErr != nil {
+				lastErr = qErr
+				if scope.AccountID != "" {
+					return nil, nil, "", nil, lastErr, qErr
+				}
+				continue
+			}
+			rel, rErr := s.checkAndReserveAccountStream(cand, true)
+			if rErr != nil {
+				lastErr = rErr
+				if isConcurrencyLimitError(rErr) {
+					sawConcurrencyLimit = true
+				}
+				if scope.AccountID != "" && !isConcurrencyLimitError(rErr) {
+					return nil, nil, "", nil, lastErr, rErr
+				}
+				if scope.AccountID != "" {
+					break
+				}
+				continue
+			}
+			account = cand
+			model = m
+			mid = m.ModelName
+			initialRelease = rel
+			break
+		}
+		if account != nil || !sawConcurrencyLimit || waitDeadline.IsZero() {
+			break
+		}
+		waited, wErr := s.waitForAccountSlot(ctx, waitDeadline, maxWaiters)
+		if wErr != nil {
+			return nil, nil, "", nil, lastErr, wErr
+		}
+		if !waited {
+			break
+		}
+		lastErr = nil
+	}
+	return account, model, mid, initialRelease, lastErr, nil
+}
+
+// resolveSmartAutoFallbackAccount finds an eligible account + Auto model when a
+// smart-auto promoted request exhausts its promoted target mid-flight.
+func (s *Server) resolveSmartAutoFallbackAccount(
+	accts []*AccountState,
+	scope AuthScope,
+	current *AccountState,
+	originGroup string,
+	fallbackModel string,
+	hasher *prompt.HistoryHasher,
+) (*AccountState, *gemini.ModelInfo) {
+	if strings.TrimSpace(fallbackModel) == "" {
+		return nil, nil
+	}
+	if scope.AccountID != "" {
+		if current == nil || accountBlockedError(current) != nil {
+			return nil, nil
+		}
+		m := resolveModelOnAccount(current, fallbackModel)
+		if m == nil {
+			return nil, nil
+		}
+		return current, m
+	}
+	return s.pickFallbackAccountOrQueue(accts, map[string]bool{}, originGroup, fallbackModel, hasher)
+}
+
+func effortStringForThinkingLevel(thinkLvl int) string {
+	switch thinkLvl {
+	case 4:
+		return "medium"
+	case 2:
+		return "high"
+	default:
+		return "low"
+	}
 }

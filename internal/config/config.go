@@ -37,6 +37,9 @@ type Config struct {
 	SearchTimeout           time.Duration
 	Temporary               bool
 	AutoTitle               bool
+	SmartAutoToolsModel     string
+	SmartAutoEffort         string
+	SmartAutoLongBytes      int
 	RejectDowngrade         bool
 	DebugSession            bool
 	SubstitutionRetryDelay  time.Duration
@@ -286,6 +289,7 @@ func FromEnv() *Config {
 	protocolMode := lookupEnum("BRIDGE_PROTOCOL_MODE", "bridge", []string{"bridge", "web"})
 	personalContext := lookupEnum("BRIDGE_PERSONAL_CONTEXT", "auto", []string{"auto", "off", "on"})
 	accountStrategy := lookupEnum("BRIDGE_ACCOUNT_STRATEGY", "rotate", []string{"rotate", "lru", "fill-first"})
+	smartAutoEffort := lookupEnum("BRIDGE_SMART_AUTO_EFFORT", "low", []string{"", "low", "medium", "high"})
 	accountPriority := parseCSVList(lookup("BRIDGE_ACCOUNT_PRIORITY"))
 	ipv6Default := "auto"
 	if lookup("BRIDGE_DISABLE_IPV6") == "1" {
@@ -335,6 +339,9 @@ func FromEnv() *Config {
 		SearchTimeout:           time.Duration(lookupPositiveInt("BRIDGE_SEARCH_TIMEOUT_MS", 180000, 10000)) * time.Millisecond,
 		Temporary:               lookupBool("BRIDGE_TEMPORARY", false),
 		AutoTitle:               lookupBool("BRIDGE_AUTO_TITLE", false),
+		SmartAutoToolsModel:     strings.TrimSpace(lookup("BRIDGE_SMART_AUTO_TOOLS_MODEL")),
+		SmartAutoEffort:         smartAutoEffort,
+		SmartAutoLongBytes:      lookupNonNegInt("BRIDGE_SMART_AUTO_LONG_BYTES", 0),
 		RejectDowngrade:         lookupBool("BRIDGE_REJECT_DOWNGRADE", true),
 		DebugSession:            lookupBool("BRIDGE_DEBUG_SESSION", false),
 		SubstitutionRetryDelay:  time.Duration(subRetryMs) * time.Millisecond,

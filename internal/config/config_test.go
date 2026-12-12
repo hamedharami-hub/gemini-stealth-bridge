@@ -76,6 +76,20 @@ func TestMediaPlainFetchIsOptInAndHonorsConfigPrecedence(t *testing.T) {
 	if Load().ModelToolFlag {
 		t.Fatal("BRIDGE_MODEL_TOOL_FLAG must be opt-in (false by default)")
 	}
+	t.Setenv("BRIDGE_SMART_AUTO_TOOLS_MODEL", "")
+	t.Setenv("BRIDGE_SMART_AUTO_EFFORT", "")
+	t.Setenv("BRIDGE_SMART_AUTO_LONG_BYTES", "")
+	defCfg := Load()
+	if defCfg.SmartAutoToolsModel != "" || defCfg.SmartAutoEffort != "low" || defCfg.SmartAutoLongBytes != 0 {
+		t.Fatalf("unexpected smart-auto defaults: model=%q effort=%q long=%d", defCfg.SmartAutoToolsModel, defCfg.SmartAutoEffort, defCfg.SmartAutoLongBytes)
+	}
+	t.Setenv("BRIDGE_SMART_AUTO_TOOLS_MODEL", "gemini-4-hydrogen")
+	t.Setenv("BRIDGE_SMART_AUTO_EFFORT", "medium")
+	t.Setenv("BRIDGE_SMART_AUTO_LONG_BYTES", "20000")
+	onCfg := Load()
+	if onCfg.SmartAutoToolsModel != "gemini-4-hydrogen" || onCfg.SmartAutoEffort != "medium" || onCfg.SmartAutoLongBytes != 20000 {
+		t.Fatalf("unexpected smart-auto overrides: model=%q effort=%q long=%d", onCfg.SmartAutoToolsModel, onCfg.SmartAutoEffort, onCfg.SmartAutoLongBytes)
+	}
 }
 
 func TestSaveEnvFileMergesConcurrentUpdates(t *testing.T) {
