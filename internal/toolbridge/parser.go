@@ -87,7 +87,31 @@ var (
 		{"tool-budget-exhausted-fa", regexp.MustCompile(`(?:سقف|محدودیت|سهمیه|بودجه|تعداد\s*مجاز)\s*(?:استفاده\s*از\s*)?[^\n.]{0,20}ابزار[^\n.]{0,60}(?:تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|به\s*پایان|پایان\s*یافت|صفر|نیست|باقی\s*نمانده|رسید|رسیده)`)},
 		{"tools-exhausted-fa", regexp.MustCompile(`ابزار(?:ها|های)?\s*(?:من|ام|م|ما)?\s*[^\n.]{0,20}(?:تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|به\s*پایان\s*رسید|ته\s*کشید)`)},
 		{"none-remaining-fa", regexp.MustCompile(`(?:ابزاری|فراخوانی\s*ابزاری)\s*(?:برایم|برای\s*من|دیگر)?\s*باقی\s*نمانده`)},
+		// Availability / execution refusal claims in Persian/Farsi.
+		{"tools-unavailable-fa", regexp.MustCompile(`(?:(?:ابزارها(?:ی\s+(?:لازم|مورد\s*نیاز|فراخوانی|اجرا|اجرایی|کمکی|سیستمی|این\s+(?:محیط|نشست|نوبت|سشن)))?|(?:فراخوانی|اجرای)\s+ابزار(?:ها)?)\s+(?:در\s+این\s+(?:محیط|نشست|نوبت|سشن|اجرا|ران)\s+)?(?:در\s*حال\s*حاضر\s+)?(?:برای\s*من\s+)?(?:در\s*دسترس\s*نیست(?:ند)?|غیر\s*فعال\s*(?:است|هستند|شده(?:\s*است|\s*اند)?)|فعال\s*نیست(?:ند)?|موجود\s*نیست(?:ند)?|وجود\s*ندارد)|در\s+این\s+(?:محیط|نشست|نوبت|سشن|اجرا|ران)[^\n.!؟،؛]{0,30}(?:به\s+)?(?:هیچ\s+)?(?:ابزاری|ابزارها|ابزارهای\s+(?:لازم|مورد\s*نیاز|اجرایی|فراخوانی))\s+(?:دسترسی\s*ندارم|در\s*دسترس\s*نیست(?:ند)?|فعال\s*نیست(?:ند)?|غیر\s*فعال\s*(?:است|هستند)|وجود\s*ندارد|موجود\s*نیست))`)},
+		{"cannot-invoke-fa", regexp.MustCompile(`(?:(?:نمی\s*توانم|نمی\s*تونم|قادر\s+نیستم|قادر\s+به)[^\n.!؟،؛]{0,45}(?:فراخوانی|اجرای|استفاده\s+از|صدا\s*زدن)[^\n.!؟،؛]{0,30}(?:ابزار(?:ها|های)?|tool(?:s|\s+calls?)?)|(?:نمی\s*توانم|نمی\s*تونم)[^\n.!؟،؛]{0,25}(?:از\s+)?(?:ابزار(?:ها|ی)?|tool(?:s)?)[^\n.!؟،؛]{0,35}(?:اجرا|فراخوانی|استفاده|صدا\s*بزنم)|امکان\s+(?:فراخوانی|اجرای|استفاده\s+از)\s+(?:موفق\s*)?(?:ابزار(?:ها|های)?|tool(?:s)?)[^\n.!؟،؛]{0,45}(?:وجود\s*ندارد|نیست|فراهم\s*نیست|ندارم))`)},
+		{"declared-tools-unusable-fa", regexp.MustCompile(`(?:در\s+تعریف\s+ابزارها|در\s+فهرست\s+ابزارها)[^\n.!؟]{0,160}(?:اما|ولی)[^\n.!؟]{0,140}(?:در\s*دسترس\s*نیست|فعال\s*نیست|فعال/در\s*دسترس\s*نیست|غیر\s*فعال|امکان\s+فراخوانی[^\n.!؟]{0,40}وجود\s*ندارد|قابل\s+(?:فراخوانی|اجرا|استفاده)\s*نیست)`)},
+		{"declared-tools-unusable-en", regexp.MustCompile(`(?i)\b(?:tool\s+definitions?|listed\s+(?:in|among)\s+(?:the\s+)?(?:available\s+)?tools?)\b[^.!?\n]{0,120}\b(?:but|however)\b[^.!?\n]{0,120}\b(?:not\s+available|unavailable|disabled|cannot\s+be\s+(?:called|invoked|used|executed)|not\s+active)\b`)},
 	}
+	// webToolRefusalPatterns detect claims that web search, web extraction, or
+	// external browsing is unavailable in this environment. They are checked ONLY
+	// when the request actually declares at least one web/search/browser tool so
+	// a model without web tools can still truthfully tell the user it cannot
+	// browse the web.
+	webToolRefusalPatterns = []struct {
+		name string
+		re   *regexp.Regexp
+	}{
+		{"web-tools-unavailable-fa", regexp.MustCompile(`(?:(?:ابزار(?:ها|های)?\s+(?:جست\s*و?\s*جو|وب|فراخوانی\s*وب|جست\s*و?\s*جوی\s*وب|مرورگر)|جست\s*و?\s*جو(?:ی)?\s*(?:وب|اینترنت|در\s*وب)|فراخوانی\s*وب)[^\n.!؟،؛]{0,65}(?:در\s*دسترس\s*نیست(?:ند)?|غیر\s*فعال\s*(?:است|هستند|شده)|فعال\s*نیست(?:ند)?|فعال/در\s*دسترس\s*نیست(?:ند)?|موجود\s*نیست(?:ند)?|وجود\s*ندارد)|در\s+این\s+(?:محیط|نشست|نوبت|سشن|اجرا|ران)[^\n.!؟؛]{0,80}(?:دسترسی[^\n.!؟؛]{0,45}به\s+(?:جست\s*و?\s*جو(?:ی\s*وب)?|وب|اینترنت|صفحات\s*(?:بیرونی|خارجی))[^\n.!؟؛]{0,45}(?:فعال/در\s*دسترس\s*نیست|در\s*دسترس\s*نیست|فعال\s*نیست|غیر\s*فعال|ندارم|وجود\s*ندارد)|امکان\s+(?:جست\s*و?\s*جو(?:ی\s*(?:مستقیم|آنلاین|وب|عمومی))?|باز\s*کردن\s+صفح(?:ه|ات)|فراخوانی\s*وب|دسترسی\s+به\s+(?:وب|اینترنت))[^\n.!؟؛]{0,45}(?:وجود\s*ندارد|نیست|ندارم))|(?:به\s+)?(?:جست\s*و?\s*جوی\s*وب|اینترنت|وب\s*زنده)\s+(?:در\s+این\s+(?:محیط|نشست|نوبت|سشن)\s+)?دسترسی\s*ندارم|(?:نمی\s*توانم|نمی\s*تونم)[^\n.!؟،؛]{0,30}(?:در\s+(?:وب|اینترنت)|صفحات\s*(?:بیرونی|خارجی))[^\n.!؟،؛]{0,30}(?:جست\s*و?\s*جو|باز\s*کنم|بررسی\s*کنم|واکشی\s*کنم))`)},
+		{"web-tools-unavailable-en", regexp.MustCompile(`(?i)(?:\b(?:web\s*search|web\s*extract(?:ion)?|web\s*brows(?:ing|er)|internet\s*search|external\s+web\s+access)\b[^.!?\n,;]{0,60}\b(?:is|are)\s+(?:currently\s+)?(?:not\s+available|unavailable|disabled|not\s+active)\b|\b(?:i\s+)?(?:do\s+not|don't|cannot|can't)\s+have\s+access\s+to\s+(?:live\s+)?(?:web\s*search|the\s+internet|external\s+(?:web|websites|pages|urls)|web\s+browsing)\b|\b(?:cannot|can't|unable\s+to)\s+(?:search\s+the\s+web|browse\s+the\s+web|access\s+external\s+(?:web|websites|pages|urls)|fetch\s+(?:web\s+)?pages)\s+in\s+this\s+(?:environment|session|turn|hosted\s+environment)\b)`)},
+	}
+	// toolExecutionErrorReportRe identifies sentences reporting an actual runtime
+	// tool failure (HTTP status, timeout, error returned after invoking a tool)
+	// so genuine failure explanations are never mistaken for protocol refusals.
+	toolExecutionErrorReportRe = regexp.MustCompile(`(?i)(?:\b(?:error|timeout|timed\s+out|failed\s+with|returned|status\s+code|http\s+[45]\d\d|403|404|429|500|502|503|504|i\s+called|i\s+ran|after\s+calling)\b|خطا(?:ی|یی)?|ارور|تایم\s*اوت|پاسخ\s*نداد|برگرداند|ناموفق\s*بود|اجرا\s*کردم|صدا\s*زدم|فراخوانی\s*کردم)`)
+	// namedToolUnavailableRe matches availability/cannot-invoke assertions in the
+	// same sentence as an explicitly named declared tool.
+	namedToolUnavailableRe = regexp.MustCompile(`(?i)(?:\b(?:is|are)\s+(?:currently\s+)?(?:not\s+available|unavailable|disabled|not\s+active)\b|\b(?:cannot|can't|unable\s+to)\s+(?:call|invoke|execute|run|use)\b|در\s*دسترس\s*نیست(?:ند)?|فعال\s*نیست(?:ند)?|فعال/در\s*دسترس\s*نیست(?:ند)?|غیر\s*فعال\s*(?:است|هستند)|موجود\s*نیست(?:ند)?|امکان\s+(?:فراخوانی|اجرای|استفاده\s+از)[^\n.!؟؛]{0,40}وجود\s*ندارد|(?:نمی\s*توانم|نمی\s*تونم)[^\n.!؟؛]{0,35}(?:اجرا|فراخوانی|استفاده|صدا\s*بزنم))`)
 	toolGuardFaRe = regexp.MustCompile(`(?:(?:سقف|محدودیت|سهمیه|سقیه|پایان|اتمام|تمام|تموم|صفر)\s*[^\n.]{0,25}فراخوانی\s*ابزار|فراخوانی\s*ابزار[^\n.]{0,40}(?:پایان|اتمام|تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|صفر|باقی\s*نمانده)|(?:سقف|محدودیت|سهمیه|بودجه|تعداد\s*مجاز)\s*(?:استفاده\s*از\s*)?[^\n.]{0,20}ابزار[^\n.]{0,60}(?:تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|به\s*پایان|پایان\s*یافت|صفر|باقی\s*نمانده)|ابزار(?:ها|های)?\s*(?:من|ام|م|ما)?\s*[^\n.]{0,20}(?:تمام\s*شد|تمام\s*شده|تموم\s*شد|تموم\s*شده|به\s*پایان\s*رسید|ته\s*کشید)|(?:ابزاری|فراخوانی\s*ابزاری)\s*(?:برایم|برای\s*من|دیگر)?\s*باقی\s*نمانده)`)
 )
 
@@ -181,6 +205,64 @@ func unwrapIdenticalMarkdownLinks(s string) string {
 // makes the tool_call_error retry illegal.
 const RefusalWindowBytes = 2000
 
+// normalizePersianForRefusal canonicalizes Persian/Arabic letter variants
+// (ي/ك/ة/ۀ/أ/إ), strips Arabic diacritics/tatweel, and folds ZWNJ/NBSP to an
+// ASCII space so refusal regexes match consistently across typography styles.
+// Pure ASCII/Latin inputs return unchanged without allocating.
+func normalizePersianForRefusal(s string) string {
+	needsNorm := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			needsNorm = true
+			break
+		}
+	}
+	if !needsNorm {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\u064A': // Arabic Yeh -> Persian Yeh
+			b.WriteRune('\u06CC')
+		case r == '\u0643': // Arabic Kaf -> Persian Kaf
+			b.WriteRune('\u06A9')
+		case r == '\u0629' || r == '\u06C0': // Teh Marbuta / Heh with Yeh -> Heh
+			b.WriteRune('\u0647')
+		case r == '\u0623' || r == '\u0625': // Alef with Hamza -> Alef
+			b.WriteRune('\u0627')
+		case r == '\u200C' || r == '\u00A0': // ZWNJ / NBSP -> space
+			b.WriteByte(' ')
+		case (r >= '\u064B' && r <= '\u065F') || r == '\u0670' || r == '\u0640':
+			// Strip combining Arabic/Persian diacritics (e.g. kasra in "محیطِ") and tatweel.
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// normalizeRefusalWindow collapses whitespace, folds Persian/Arabic typography,
+// and bounds the prefix to RefusalWindowBytes on a valid UTF-8 rune boundary.
+func normalizeRefusalWindow(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = normalizePersianForRefusal(trimmed)
+	trimmed = strings.Join(strings.Fields(trimmed), " ")
+	if len(trimmed) > RefusalWindowBytes {
+		cut := RefusalWindowBytes
+		for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
+			cut--
+		}
+		trimmed = trimmed[:cut]
+	}
+	return trimmed
+}
+
 // IsToolProtocolRefusal reports whether a plain-text reply is an invented
 // refusal of the tool-calling protocol.
 func IsToolProtocolRefusal(text string) bool {
@@ -197,23 +279,166 @@ func IsToolProtocolRefusal(text string) bool {
 	// phrase it uses across lines ("sedang tidak\n tersedia"). Collapse every
 	// whitespace run to one space first: the patterns are phrase-shaped, and a
 	// newline in the middle of a phrase must not hide the refusal.
-	trimmed = strings.Join(strings.Fields(trimmed), " ")
-	if len(trimmed) > RefusalWindowBytes {
-		trimmed = trimmed[:RefusalWindowBytes]
-	}
+	window := normalizeRefusalWindow(trimmed)
 	// These detectors are bounded by the same window as the pattern list: a
 	// late mention inside an otherwise legitimate long answer must stay an
 	// answer, and the streaming gate only holds RefusalWindowBytes anyway.
-	if toolProtocolRefusalEsRe.MatchString(trimmed) {
+	if toolProtocolRefusalEsRe.MatchString(window) {
 		return true
 	}
-	if toolBudgetClaimRe.MatchString(trimmed) {
+	if toolBudgetClaimRe.MatchString(window) {
 		return true
 	}
-	if toolProtocolRefusalRe.MatchString(trimmed) {
+	if toolProtocolRefusalRe.MatchString(window) {
 		return true
 	}
-	return matchToolProtocolRefusal(trimmed)
+	return matchToolProtocolRefusal(window)
+}
+
+// ContractToolNames extracts the declared tool names from a validated contract.
+func ContractToolNames(contract *Contract) []string {
+	if contract == nil || len(contract.Tools) == 0 || contract.ChoiceMode == "none" {
+		return nil
+	}
+	names := make([]string, 0, len(contract.Tools))
+	for _, t := range contract.Tools {
+		if t.Name != "" {
+			names = append(names, t.Name)
+		}
+	}
+	return names
+}
+
+// ToolNamesFromRaw extracts declared tool names from raw OpenAI/Anthropic/Responses
+// tool definitions without returning validation errors.
+func ToolNamesFromRaw(tools any) []string {
+	arr, ok := tools.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(arr))
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		if fn, ok := m["function"].(map[string]any); ok && fn != nil {
+			if name, _ := fn["name"].(string); strings.TrimSpace(name) != "" {
+				names = append(names, strings.TrimSpace(name))
+				continue
+			}
+		}
+		if name, _ := m["name"].(string); strings.TrimSpace(name) != "" {
+			names = append(names, strings.TrimSpace(name))
+		}
+	}
+	return names
+}
+
+func isWebSearchOrFetchToolName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return false
+	}
+	if idx := strings.LastIndex(n, "__"); idx >= 0 && idx+2 < len(n) {
+		n = n[idx+2:]
+	}
+	if idx := strings.LastIndexAny(n, ".:/"); idx >= 0 && idx+1 < len(n) {
+		n = n[idx+1:]
+	}
+	switch n {
+	case "web_search", "web_extract", "web_fetch", "web_browse", "web_scrape",
+		"search_web", "google_search", "internet_search", "online_search",
+		"bing_search", "brave_search", "tavily_search", "exa_search",
+		"perplexity_search", "searxng_search", "ddg_search", "duckduckgo_search",
+		"fetch_url", "url_fetch", "fetch_webpage", "fetch_page", "http_fetch",
+		"browse", "browse_web", "browser", "browser_exec", "browser_navigate",
+		"browser_open", "browser_goto", "browser_fetch", "firecrawl_scrape",
+		"firecrawl_search", "crawl_url":
+		return true
+	}
+	for _, prefix := range []string{"web_", "browser_", "firecrawl_", "tavily_", "perplexity_", "searx", "brave_web", "exa_"} {
+		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWebTool(toolNames []string) bool {
+	for _, n := range toolNames {
+		if isWebSearchOrFetchToolName(n) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsToolNameToken(lowerSentence, lowerTool string) bool {
+	if len(lowerTool) < 4 {
+		return false
+	}
+	start := 0
+	for {
+		idx := strings.Index(lowerSentence[start:], lowerTool)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(lowerTool)
+		leftOK := pos == 0 || !isIdentASCII(lowerSentence[pos-1])
+		rightOK := end == len(lowerSentence) || !isIdentASCII(lowerSentence[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+}
+
+func isIdentASCII(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// IsToolProtocolRefusalForTools extends IsToolProtocolRefusal with tool-aware
+// checks: when web/search/browser tools are declared, hallucinated claims that
+// web search or external page access is unavailable in this environment are
+// caught; and when any declared tool is explicitly named as unavailable/disabled
+// in the opening window (without reporting an actual tool execution error), it
+// is caught as well.
+func IsToolProtocolRefusalForTools(text string, toolNames []string) bool {
+	if IsToolProtocolRefusal(text) {
+		return true
+	}
+	if len(toolNames) == 0 {
+		return false
+	}
+	window := normalizeRefusalWindow(text)
+	if window == "" {
+		return false
+	}
+	webDeclared := hasWebTool(toolNames)
+	for _, sentence := range splitRefusalSentences(window) {
+		s := strings.TrimSpace(sentence)
+		if s == "" || toolExecutionErrorReportRe.MatchString(s) {
+			continue
+		}
+		if webDeclared {
+			for _, p := range webToolRefusalPatterns {
+				if p.re.MatchString(s) {
+					return true
+				}
+			}
+		}
+		if namedToolUnavailableRe.MatchString(s) {
+			lower := strings.ToLower(s)
+			for _, tn := range toolNames {
+				if containsToolNameToken(lower, strings.ToLower(strings.TrimSpace(tn))) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // RefusalErrorText is the message carried by a tool_call_error that was caused
@@ -275,7 +500,7 @@ func splitRefusalSentences(s string) []string {
 }
 
 var (
-	refusalSentenceSplitRe = regexp.MustCompile(`[.!?\n]+`)
+	refusalSentenceSplitRe = regexp.MustCompile(`[.!?\n؟؛]+`)
 	// A zero standing alone as a count: not "10", "0.5", or "100".
 	refusalZeroRe         = regexp.MustCompile(`(?:^|[\s(*_:=])(?:0|zero|nol)(?:$|[\s)*_.,:;])`)
 	refusalToolWordRe     = regexp.MustCompile(`\b(?:tool|tools|tool[- ]?calls?|function[- ]?calls?|pemanggilan\s+tool|fungsi|search\s+calls?)\b`)
@@ -1320,7 +1545,7 @@ func InterpretReply(reply string, tools any, toolChoice any) (*InterpretResult, 
 	if contract.ChoiceMode == "required" || contract.ChoiceMode == "function" {
 		return nil, toolCallError(fmt.Sprintf("the model did not return the required tool call (%s)", parsed.Reason))
 	}
-	if IsToolProtocolRefusal(reply) {
+	if IsToolProtocolRefusalForTools(reply, ContractToolNames(contract)) {
 		return nil, toolCallError(ToolProtocolRefusalError)
 	}
 	return nil, nil

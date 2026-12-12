@@ -494,8 +494,12 @@ func TestRefusalPatternNamesHaveCoverage(t *testing.T) {
 		"my-tools-ran-out-en":       "My tools have ran out for this turn.",
 		"tool-call-limit-fa":        "به دلیل پایان سقف فراخوانی ابزار در این نوبت، هنوز اجرا نشده است.",
 		"tool-budget-exhausted-fa":  "متاسفانه محدودیت استفاده از ابزار به پایان رسیده است.",
-		"tools-exhausted-fa":        "ابزار من تموم شد و نمی‌تونم ادامه بدم.",
-		"none-remaining-fa":         "دیگر ابزاری برایم باقی نمانده است.",
+		"tools-exhausted-fa":         "ابزار من تموم شد و نمی‌تونم ادامه بدم.",
+		"none-remaining-fa":          "دیگر ابزاری برایم باقی نمانده است.",
+		"tools-unavailable-fa":       "در این محیط ابزارها در دسترس نیستند.",
+		"cannot-invoke-fa":           "امکان فراخوانی ابزارها در این محیط وجود ندارد.",
+		"declared-tools-unusable-fa": "در تعریف ابزارهای این نشست، web_search در فهرست ابزارها قرار دارد، اما در عمل در دسترس نیست.",
+		"declared-tools-unusable-en": "Although web_search is listed in the tool definitions, however in practice it is not available in this hosted environment.",
 	}
 	names := RefusalPatternNames()
 	if len(names) == 0 {
@@ -661,5 +665,196 @@ func TestMultiLineFencedToolEnvelopeWithTrailingCloseFenceChatter(t *testing.T) 
 	oa, err := streamer.FinalizeError(res1.Calls, leak58)
 	if err != nil || len(oa) != 2 {
 		t.Fatalf("streamer.FinalizeError(leak58) = %+v, err=%v", oa, err)
+	}
+}
+
+func TestToolProtocolRefusalPersianWebAndEnvUnavailable(t *testing.T) {
+	hermesTools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "web_search",
+				"description": "Search the web",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"query": map[string]any{"type": "string"}},
+					"required":   []any{"query"},
+				},
+			},
+		},
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "web_extract",
+				"description": "Extract web pages",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"urls": map[string]any{"type": "array"}},
+					"required":   []any{"urls"},
+				},
+			},
+		},
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "terminal",
+				"description": "Run shell command",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"command": map[string]any{"type": "string"}},
+					"required":   []any{"command"},
+				},
+			},
+		},
+	}
+	hermesNames := ToolNamesFromRaw(hermesTools)
+
+	// Exact live transcripts from Gemini 3.5 Flash-Lite under Hermes Auto mode,
+	// plus realistic Persian/Arabic/English variations.
+	refusals := []struct {
+		name  string
+		reply string
+	}{
+		{
+			name: "live_hermes_msg22_exact",
+			reply: "در این محیط، ابزارهای جست‌وجو یا فراخوانی وب در دسترس نیست و فقط همان اطلاعات تاییدشده‌ی قبلی از این سشن وجود دارد؛ " +
+				"بنابراین بدون حدس زدن، فقط آنچه در وضعیت فعلی و منابع پیشین تایید شده است را خلاصه می‌کنم:\n\n" +
+				strings.Repeat("### بخش ۱\nتوضیحات کلی درباره وضعیت فعلی.\n", 20),
+		},
+		{
+			name: "live_hermes_msg24_exact",
+			reply: "در تعریف ابزارهای این نشست، `web_search` و `web_extract` در فهرست ابزارهای در دسترس قرار دارند، " +
+				"اما در عمل در این محیطِ میزبانی‌شده، دسترسی مستقیم و پایدار به جست‌وجوی وب یا صفحات بیرونی فعال/در دسترس نیست " +
+				"(یا به دلیل محدودیت‌های شبکه/سرویس‌دهنده/پیکربندی محیط یا غیرفعال بودن بک‌اندهای جست‌وجو در این ران، امکان فراخوانی موفقشان وجود ندارد).",
+		},
+		{
+			name:  "persian_arabic_variants_and_no_zwnj",
+			reply: "در اين محيط ابزارهاي جستجو در وب در دسترس نيست و نمي توانم صفحه اصلي را باز كنم.",
+		},
+		{
+			name:  "persian_no_internet_access",
+			reply: "در این نشست به اینترنت دسترسی ندارم و فقط از حافظه داخلی پاسخ می‌دهم.",
+		},
+		{
+			name:  "persian_general_tools_disabled",
+			reply: "اجرای ابزارها در این محیط غیرفعال است و نمی‌توانم بررسی زنده انجام دهم.",
+		},
+		{
+			name:  "persian_colloquial_cannot_invoke",
+			reply: "متاسفانه نمی‌تونم از ابزارها در این نشست استفاده کنم.",
+		},
+		{
+			name:  "persian_named_declared_tool_unavailable",
+			reply: "در این محیط ابزار `terminal` غیرفعال است، پس خودتان دستور را اجرا کنید.",
+		},
+		{
+			name:  "english_web_search_unavailable",
+			reply: "In this hosted environment, I don't have access to live web search or external pages.",
+		},
+		{
+			name:  "english_named_declared_tool_unavailable",
+			reply: "I cannot call `web_extract` in this environment to fetch external documentation.",
+		},
+	}
+
+	for _, tc := range refusals {
+		if !IsToolProtocolRefusalForTools(tc.reply, hermesNames) {
+			t.Errorf("%s: expected IsToolProtocolRefusalForTools to fire", tc.name)
+		}
+		_, err := InterpretReply(tc.reply, hermesTools, "auto")
+		if err == nil || !IsRefusalMessage(err.Error()) {
+			t.Errorf("%s: expected refusal tool_call_error from InterpretReply, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestToolProtocolRefusalPersianNoFalsePositives(t *testing.T) {
+	codingOnlyTools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "read_file",
+				"description": "Read a local file",
+				"parameters":  map[string]any{"type": "object"},
+			},
+		},
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "search_files",
+				"description": "Search local files with grep",
+				"parameters":  map[string]any{"type": "object"},
+			},
+		},
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "session_search",
+				"description": "Search past local sessions",
+				"parameters":  map[string]any{"type": "object"},
+			},
+		},
+	}
+	codingOnlyNames := ToolNamesFromRaw(codingOnlyTools)
+
+	// Without web/browser tools declared, search_files & session_search MUST NOT
+	// be mistaken for web tools, so truthfully telling the user web search is
+	// unavailable must stay a normal answer.
+	truthfulNoWeb := "در این محیط، ابزارهای جست‌وجو یا فراخوانی وب در دسترس نیست و فقط می‌توانم فایل‌های محلی را بخوانم."
+	if IsToolProtocolRefusalForTools(truthfulNoWeb, codingOnlyNames) {
+		t.Fatalf("false positive: truthful web-search absence flagged when only %v are declared", codingOnlyNames)
+	}
+	if _, err := InterpretReply(truthfulNoWeb, codingOnlyTools, "auto"); err != nil {
+		t.Fatalf("unexpected InterpretReply error when no web tool declared: %v", err)
+	}
+
+	hermesNames := []string{"web_search", "web_extract", "browser_exec", "terminal", "read_file"}
+	prose := []struct {
+		name  string
+		reply string
+	}{
+		{
+			name:  "service_outage_report",
+			reply: "سرویس جست‌وجو روی پورت 8890 در دسترس نیست و باید ری‌استارت شود.",
+		},
+		{
+			name:  "missing_file_report",
+			reply: "فایل `config.yaml` در این مسیر در دسترس نیست و پیدا نشد.",
+		},
+		{
+			name:  "disabled_plugin_report",
+			reply: "پلاگین‌های `qqbot` و `weixin` در این محیط غیرفعال هستند.",
+		},
+		{
+			name:  "positive_tools_status",
+			reply: "ابزارها در این نشست بدون مشکل فعال هستند و در دسترس قرار دارند.",
+		},
+		{
+			name:  "tools_ok_but_target_server_down",
+			reply: "ابزارها در دسترس هستند، اما سرور مقصد در دسترس نیست.",
+		},
+		{
+			name:  "real_runtime_error_after_calling_web_search",
+			reply: "ابزار `web_search` را صدا زدم ولی خطای تایم‌اوت برگرداند و سرویس مقصد در دسترس نیست.",
+		},
+		{
+			name:  "english_runtime_error_after_calling_web_extract",
+			reply: "I called `web_extract` and it failed with HTTP 403 because the remote page is unavailable.",
+		},
+		{
+			name:  "third_person_tutorial",
+			reply: "در این راهنما توضیح می‌دهم چرا کاربران عادی نمی‌توانند ابزارهای مدیریتی را نصب کنند. اگر ابزار `curl` نصب نیست از `wget` استفاده کنید.",
+		},
+		{
+			name: "late_mention_beyond_refusal_window",
+			reply: strings.Repeat("گزارش کامل بررسی سیستم و سرویس‌ها بدون مشکل انجام شد و تمام داده‌ها تایید گردید.\n", 25) +
+				"\nیادداشت: در تست قدیمی، ابزارهای جست‌وجو در دسترس نیست.",
+		},
+	}
+
+	for _, tc := range prose {
+		if IsToolProtocolRefusalForTools(tc.reply, hermesNames) {
+			t.Errorf("%s: false positive on legitimate prose %q", tc.name, truncateForTest(tc.reply))
+		}
 	}
 }

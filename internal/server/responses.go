@@ -559,6 +559,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 	requested := prep.requested
 	effortStr := prep.effortStr
 	hasTools := prep.hasTools
+	toolNames := toolbridge.ContractToolNames(prep.contract)
 	toolsRaw = prep.toolsRaw
 	stream := prep.stream
 	buffered := prep.buffered
@@ -1064,7 +1065,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 							return transport.NewUpstreamError("upstream revised an already streamed answer", 502, "upstream_revision", nil, nil)
 						}
 						if hasTools && sentText == "" {
-							if toolbridge.IsToolProtocolRefusal(clean) {
+							if toolbridge.IsToolProtocolRefusalForTools(clean, toolNames) {
 								return transport.NewUpstreamError(toolbridge.RefusalErrorText, 502, "tool_call_error", nil, nil)
 							}
 							if len(clean) <= toolbridge.RefusalWindowBytes {
@@ -1109,7 +1110,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 							}
 						}
 						if identityVerified && prep.limits.streamable() {
-							if hasTools && sentText == "" && toolbridge.IsToolProtocolRefusal(clean) {
+							if hasTools && sentText == "" && toolbridge.IsToolProtocolRefusalForTools(clean, toolNames) {
 								return transport.NewUpstreamError(toolbridge.RefusalErrorText, 502, "tool_call_error", nil, nil)
 							}
 							if !hasTools {
@@ -1123,7 +1124,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 										sentText = visible
 									}
 								}
-							} else if !mediaToolUsed && len(clean) > 480 && !toolbridge.IsToolProtocolRefusal(clean) && gemini.GeminiErrorReply(clean) == "" {
+							} else if !mediaToolUsed && len(clean) > 480 && !toolbridge.IsToolProtocolRefusalForTools(clean, toolNames) && gemini.GeminiErrorReply(clean) == "" {
 								if safePrefix := toolbridge.SafeStreamablePrefix(clean); len(safePrefix) > len(sentText) {
 									if tail, ok := remainingStreamTail(safePrefix, sentText); ok && tail != "" {
 										emitTextDelta(tail)

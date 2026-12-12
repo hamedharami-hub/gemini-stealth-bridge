@@ -986,10 +986,11 @@ func FlattenMessagesWithStats(
 	opts FlattenOptions,
 ) (string, []AttachmentPart, FlattenStats, error) {
 	var (
-		sys          []string
-		turns        []turnEntry
-		callNames    = make(map[string]string)
-		imageCounter int
+		sys               []string
+		turns             []turnEntry
+		callNames         = make(map[string]string)
+		declaredToolNames = toolbridge.ToolNamesFromRaw(tools)
+		imageCounter      int
 	)
 
 	for _, m := range messages {
@@ -1072,10 +1073,10 @@ func FlattenMessagesWithStats(
 				text = trailingToolCallRe.ReplaceAllString(text, "")
 				text = strings.TrimSpace(text)
 			}
-			if toolbridge.IsToolProtocolRefusal(text) {
+			if toolbridge.IsToolProtocolRefusalForTools(text, declaredToolNames) {
 				wasRefusal = true
 				text = toolbridge.StripToolGuard(text)
-				if toolbridge.IsToolProtocolRefusal(text) {
+				if toolbridge.IsToolProtocolRefusalForTools(text, declaredToolNames) {
 					text = ""
 				}
 			}

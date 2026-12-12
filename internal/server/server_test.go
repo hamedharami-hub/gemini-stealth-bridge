@@ -940,7 +940,7 @@ func TestToolEnabledLiveProseAndPreambleReasoningStreaming(t *testing.T) {
 	}
 
 	// 1. Plain-text answer with tools present and KeepToolPreamble=false must stream incremental content before done=true.
-	chunk1 := strings.Repeat("Streaming plain prose answer while tools are declared in the request. ", 6) // 420 bytes
+	chunk1 := strings.Repeat("Streaming plain prose answer while tools are declared in the request. ", 8) // 560 bytes (> 480B tool-preamble holdback)
 	chunk2 := chunk1 + "Final concluding sentence."
 	var midStreamDeltas int
 	clientProse := &mockUpstream{
@@ -2956,5 +2956,160 @@ func TestFabricatedPersianToolLimitClaimIsRetriedNotShown(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
 		t.Fatalf("expected exactly 2 upstream attempts, got %d", got)
+	}
+}
+
+func TestFabricatedPersianWebSearchUnavailableIsRetriedNotStreamed(t *testing.T) {
+	srv, acct := newTestHarness(false, false)
+	fakeRefusal := "در این محیط، ابزارهای جست‌وجو یا فراخوانی وب در دسترس نیست و فقط همان اطلاعات تاییدشده‌ی قبلی از این سشن وجود دارد؛ " +
+		"بنابراین بدون حدس زدن، فقط آنچه در وضعیت فعلی و منابع پیشین تایید شده است را خلاصه می‌کنم:\n\n" +
+		"### ۱. کاربرد Antigravity CLI\nاین متن نباید به کلاینت استریم شود."
+
+	var calls int32
+	var secondPrompt string
+	var secondMetadataLen int
+	client := &mockUpstream{
+		streamFn: func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(update *gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+			n := atomic.AddInt32(&calls, 1)
+			if n == 1 {
+				// Simulate streaming chunks arriving incrementally before completion.
+				chunks := []string{
+					"در این محیط، ابزارهای جست‌وجو یا فراخوانی وب در دسترس نیست",
+					fakeRefusal,
+				}
+				for i, ch := range chunks {
+					if err := onFrame(&gemini.LineParseResult{
+						CID:    "c-refuse",
+						RID:    "r-refuse",
+						Frames: []gemini.Frame{makeFrame(ch, "", i == len(chunks)-1, testModel.ModelID)},
+					}); err != nil {
+						return &gemini.StreamResponse{Status: 200, CID: "c-refuse", RID: "r-refuse"}, err
+					}
+				}
+				return &gemini.StreamResponse{Status: 200, CID: "c-refuse", RID: "r-refuse"}, nil
+			}
+			secondPrompt = p
+			secondMetadataLen = len(opts.Metadata)
+			toolReply := "```json\n{\"tool_calls\":[{\"name\":\"web_search\",\"arguments\":{\"query\":\"antigravity cli official page\"}}]}\n```"
+			_ = onFrame(&gemini.LineParseResult{
+				CID:    "c-recover",
+				RID:    "r-recover",
+				Frames: []gemini.Frame{makeFrame(toolReply, "", true, testModel.ModelID)},
+			})
+			return &gemini.StreamResponse{Status: 200, CID: "c-recover", RID: "r-recover"}, nil
+		},
+	}
+
+	tools := []any{
+		map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "web_search",
+				"description": "Search the web",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"query": map[string]any{"type": "string"}},
+					"required":   []any{"query"},
+				},
+			},
+		},
+	}
+
+	// Include an earlier poisoned Persian refusal in history to confirm prompt
+	// flattening scrubs it on the fresh retry too.
+	messages := []any{
+		map[string]any{"role": "user", "content": "صفحه اصلی antigravity cli را بررسی کن"},
+		map[string]any{"role": "assistant", "content": "در این محیط، ابزارهای جست‌وجو یا فراخوانی وب در دسترس نیست و فقط همان اطلاعات قبلی موجود است."},
+		map[string]any{"role": "user", "content": "با web_search سرچ کن و صفحه اصلیش را دقیق در بیار"},
+	}
+
+	rec := runChat(t, srv, acct, client, map[string]any{
+		"stream":      true,
+		"messages":    messages,
+		"tools":       tools,
+		"tool_choice": "auto",
+	})
+	body := rec.Body.String()
+	if rec.Code != 200 || !strings.Contains(body, `"web_search"`) {
+		t.Fatalf("expected retried stream to return web_search tool_call, got %d: %s", rec.Code, body)
+	}
+	if strings.Contains(body, "در دسترس نیست") {
+		t.Fatalf("fabricated Persian web-search refusal leaked into streamed body: %s", body)
+	}
+	if !strings.Contains(secondPrompt, "executed externally by the caller host") {
+		t.Fatalf("expected strengthened refusal correction note on retry, got prompt tail: %.500s", secondPrompt[max(0, len(secondPrompt)-500):])
+	}
+	if strings.Contains(secondPrompt, "ابزارهای جست‌وجو یا فراخوانی وب در دسترس نیست") {
+		t.Fatalf("expected historical Persian web-search refusal to be scrubbed from retry prompt")
+	}
+	if secondMetadataLen != 0 {
+		t.Fatalf("expected retry to reset cached conversation metadata, got len=%d", secondMetadataLen)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("expected exactly 2 upstream attempts, got %d", got)
+	}
+}
+
+func TestFabricatedPersianWebSearchUnavailableResponsesParity(t *testing.T) {
+	srv, acct := newTestHarness(false, false)
+	fakeRefusal := "در تعریف ابزارهای این نشست، `web_search` و `web_extract` در فهرست ابزارهای در دسترس قرار دارند، " +
+		"اما در عمل در این محیطِ میزبانی‌شده، دسترسی مستقیم و پایدار به جست‌وجوی وب یا صفحات بیرونی فعال/در دسترس نیست."
+
+	var calls int32
+	client := &mockUpstream{
+		streamFn: func(ctx context.Context, p string, opts gemini.StreamOptions, onFrame func(update *gemini.LineParseResult) error) (*gemini.StreamResponse, error) {
+			n := atomic.AddInt32(&calls, 1)
+			if n == 1 {
+				if err := onFrame(&gemini.LineParseResult{
+					CID:    "rc1",
+					RID:    "rr1",
+					Frames: []gemini.Frame{makeFrame(fakeRefusal, "", true, testModel.ModelID)},
+				}); err != nil {
+					return &gemini.StreamResponse{Status: 200, CID: "rc1", RID: "rr1"}, err
+				}
+				return &gemini.StreamResponse{Status: 200, CID: "rc1", RID: "rr1"}, nil
+			}
+			toolReply := "```json\n{\"tool_calls\":[{\"name\":\"web_search\",\"arguments\":{\"query\":\"gogogoogle hermes plugin\"}}]}\n```"
+			_ = onFrame(&gemini.LineParseResult{
+				CID:    "rc2",
+				RID:    "rr2",
+				Frames: []gemini.Frame{makeFrame(toolReply, "", true, testModel.ModelID)},
+			})
+			return &gemini.StreamResponse{Status: 200, CID: "rc2", RID: "rr2"}, nil
+		},
+	}
+	acct.mu.Lock()
+	acct.Client = client
+	acct.mu.Unlock()
+
+	rec := httptest.NewRecorder()
+	srv.HandleResponses(context.Background(), rec, map[string]any{
+		"model":  testModel.ModelName,
+		"stream": true,
+		"input":  "صفحه اصلی gogogoogle را با web_search بررسی کن",
+		"tools": []any{
+			map[string]any{
+				"type":        "function",
+				"name":        "web_search",
+				"description": "Search the web",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"query": map[string]any{"type": "string"}},
+					"required":   []any{"query"},
+				},
+			},
+		},
+		"tool_choice": "auto",
+	}, AuthScope{OK: true, AccountID: "acct"})
+
+	body := rec.Body.String()
+	if rec.Code != 200 || !strings.Contains(body, `"web_search"`) {
+		t.Fatalf("expected /v1/responses retry to emit web_search function_call, got %d: %s", rec.Code, body)
+	}
+	if strings.Contains(body, "در دسترس نیست") {
+		t.Fatalf("fabricated Persian refusal leaked into /v1/responses stream: %s", body)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("expected exactly 2 upstream attempts on /v1/responses, got %d", got)
 	}
 }

@@ -101,6 +101,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 	requested := prep.requested
 	effortStr := prep.effortStr
 	hasTools := prep.hasTools
+	toolNames := toolbridge.ContractToolNames(prep.contract)
 	toolsRaw = prep.toolsRaw
 	stream := prep.stream
 	buffered := prep.buffered
@@ -584,7 +585,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 							return transport.NewUpstreamError("upstream revised an already streamed answer", 502, "upstream_revision", nil, nil)
 						}
 						if hasTools && sentText == "" {
-							if toolbridge.IsToolProtocolRefusal(clean) {
+							if toolbridge.IsToolProtocolRefusalForTools(clean, toolNames) {
 								return transport.NewUpstreamError(toolbridge.RefusalErrorText+" (hallucinated tool limit or refusal)", 502, "tool_call_error", nil, nil)
 							}
 							if len(clean) <= toolbridge.RefusalWindowBytes {
@@ -647,7 +648,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 						}
 						canStreamText := identityVerified && prep.limits.streamable()
 						if canStreamText {
-							if hasTools && sentText == "" && (toolStreamer == nil || !toolStreamer.SentAny()) && toolbridge.IsToolProtocolRefusal(clean) {
+							if hasTools && sentText == "" && (toolStreamer == nil || !toolStreamer.SentAny()) && toolbridge.IsToolProtocolRefusalForTools(clean, toolNames) {
 								return transport.NewUpstreamError(toolbridge.RefusalErrorText+" (hallucinated tool limit or refusal)", 502, "tool_call_error", nil, nil)
 							}
 							if !hasTools {
@@ -665,7 +666,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 										lastActiveKeepaliveAt = time.Now()
 									}
 								}
-							} else if !mediaToolUsed && (toolStreamer == nil || !toolStreamer.SentAny()) && len(clean) > 480 && gemini.GeminiErrorReply(clean) == "" && !toolbridge.IsToolProtocolRefusal(clean) {
+							} else if !mediaToolUsed && (toolStreamer == nil || !toolStreamer.SentAny()) && len(clean) > 480 && gemini.GeminiErrorReply(clean) == "" && !toolbridge.IsToolProtocolRefusalForTools(clean, toolNames) {
 								if safePrefix := toolbridge.SafeStreamablePrefix(clean); len(safePrefix) > len(sentText) {
 									if tail, ok := remainingStreamTail(safePrefix, sentText); ok && tail != "" {
 										startStream(false)
@@ -1611,10 +1612,10 @@ func appendToolErrorCorrection(fullPrompt, errMsg string) string {
 	return appendNoteBeforeAssistant(fullPrompt, note)
 }
 
-// refusalCorrectionNote contradicts the invented limit directly. The model
-// claims a per-turn tool budget that does not exist, so the correction states
-// the real contract instead of asking for better JSON.
-const refusalCorrectionNote = "[System correction: Your previous reply claimed a tool or function-call budget that does not exist. There is no per-turn tool limit, no numeric quota, and no counter to track; tools stay available for every turn of this conversation. Do not mention budgets, quotas, remaining counts, or tool availability. Take the next step now by emitting exactly one ```json {\"tool_calls\":[...]} ``` block that calls the tool the task requires, or, if the task is already complete, state the result in one short paragraph.]"
+// refusalCorrectionNote contradicts invented limits and invented environment or
+// web-access unavailability directly, reminding the model that declared tools
+// are executed externally by the caller host rather than inside its sandbox.
+const refusalCorrectionNote = "[System correction: Your previous reply falsely claimed a tool or function-call budget that does not exist, or claimed that declared tools (such as web_search, web_extract, browser, or terminal) are unavailable in this environment. That is false: there is no per-turn tool limit, no numeric quota, and every declared tool is executed externally by the caller host — NOT inside your own sandbox — so all declared tools ARE active and working right now. Do not claim tools or web access are unavailable, and do not mention budgets, quotas, remaining counts, or environment restrictions. Take the next step now by emitting ONLY a ```json {\"tool_calls\":[...]} ``` block that calls the appropriate declared tool the task requires, or, if the task is already complete and needs no tool, answer directly in one short paragraph.]"
 
 // appendNoteBeforeAssistant inserts a note immediately before the trailing
 // "Assistant:" cue, so the model reads it as the last thing before answering.
