@@ -1346,7 +1346,10 @@ func ExtractPreToolPreamble(text string) string {
 	return before
 }
 func SafeStreamablePrefix(text string) string {
-	if len(text) <= 200 {
+	// Hold back up to 480 bytes (~240 Persian chars / 2-3 sentences) when tools
+	// are active so a prose preamble before a malformed tool_call never commits
+	// sentText prematurely and blocks automatic tool_call_error retry.
+	if len(text) <= 480 {
 		return ""
 	}
 	trimmed := strings.TrimLeft(text, " \t\r\n")
@@ -1356,7 +1359,7 @@ func SafeStreamablePrefix(text string) string {
 	if hasPotentialToolMarker(text) || IsToolProtocolRefusal(text) {
 		return ""
 	}
-	safeEnd := len(text) - 96
+	safeEnd := len(text) - 160
 	if idx := strings.Index(text, "[["); idx >= 0 && idx < safeEnd {
 		safeEnd = idx
 	}

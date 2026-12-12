@@ -1123,7 +1123,7 @@ func (s *Server) HandleResponses(ctx context.Context, w http.ResponseWriter, bod
 										sentText = visible
 									}
 								}
-							} else if !mediaToolUsed && len(clean) > 200 && !toolbridge.IsToolProtocolRefusal(clean) && gemini.GeminiErrorReply(clean) == "" {
+							} else if !mediaToolUsed && len(clean) > 480 && !toolbridge.IsToolProtocolRefusal(clean) && gemini.GeminiErrorReply(clean) == "" {
 								if safePrefix := toolbridge.SafeStreamablePrefix(clean); len(safePrefix) > len(sentText) {
 									if tail, ok := remainingStreamTail(safePrefix, sentText); ok && tail != "" {
 										emitTextDelta(tail)

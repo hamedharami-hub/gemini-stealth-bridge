@@ -152,13 +152,11 @@ func TestAntiLeakToolCallShapesAndRepairs(t *testing.T) {
 	if safe == "" || len(safe) >= len(longProse) || !strings.HasPrefix(longProse, safe) {
 		t.Fatalf("expected non-empty safe prefix shorter than full text, got len=%d (full=%d)", len(safe), len(longProse))
 	}
-	midProse := strings.Repeat("Plain prose response without tools or refusals. ", 5) // ~240 bytes
-	if got := SafeStreamablePrefix(midProse); got == "" || len(got) >= len(midProse) || !strings.HasPrefix(midProse, got) {
-		t.Fatalf("expected 240-byte plain prose to begin streaming early, got len=%d", len(got))
-	}
-	shortProse := "Short reply under threshold."
-	if got := SafeStreamablePrefix(shortProse); got != "" {
-		t.Fatalf("expected short reply under 200 bytes to stay buffered, got %q", got)
+	// A 1-2 sentence Persian preamble (~280 bytes) before a potential tool call
+	// must stay buffered so malformed tool calls remain auto-retryable.
+	persianPreamble := "الان ابتدا فایل‌های اصلی پروژه و تنظیمات سرویس را بررسی می‌کنم تا ببینم علت دقیق خطا چیست و سپس دستور مناسب را اجرا خواهم کرد."
+	if got := SafeStreamablePrefix(persianPreamble); got != "" {
+		t.Fatalf("expected short Persian preamble (%d bytes) to stay buffered for tool_call_error retry, got %q", len(persianPreamble), got)
 	}
 }
 

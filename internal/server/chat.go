@@ -665,7 +665,7 @@ func (s *Server) HandleChat(ctx context.Context, w http.ResponseWriter, body map
 										lastActiveKeepaliveAt = time.Now()
 									}
 								}
-							} else if !mediaToolUsed && (toolStreamer == nil || !toolStreamer.SentAny()) && len(clean) > 200 && gemini.GeminiErrorReply(clean) == "" && !toolbridge.IsToolProtocolRefusal(clean) {
+							} else if !mediaToolUsed && (toolStreamer == nil || !toolStreamer.SentAny()) && len(clean) > 480 && gemini.GeminiErrorReply(clean) == "" && !toolbridge.IsToolProtocolRefusal(clean) {
 								if safePrefix := toolbridge.SafeStreamablePrefix(clean); len(safePrefix) > len(sentText) {
 									if tail, ok := remainingStreamTail(safePrefix, sentText); ok && tail != "" {
 										startStream(false)
